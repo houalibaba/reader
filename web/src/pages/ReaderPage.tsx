@@ -11,6 +11,7 @@ import {
 import {
   evaluateAndUnlockStoryAnimation,
   ReadingUnlockOutcome,
+  getYouTubeEmbedUrl,
   resolveStoryAnimationUrl,
   StoryRewardAnimation
 } from '../utils/rewardAnimation';
@@ -69,6 +70,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   const currentSentence = story.sentences[sentenceIndex] || story.sentences[0];
   const totalSentences = Math.max(1, story.sentences.length);
   const progressPct = Math.min(100, Math.max(5, Math.round(((sentenceIndex + 1) / totalSentences) * 100)));
+  const rewardYoutubeEmbedUrl = playingRewardAnim ? getYouTubeEmbedUrl(playingRewardAnim.url) : null;
 
   useEffect(() => {
     setLocalPinyinHint(showPinyinHint);
@@ -709,6 +711,15 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
                 alt={playingRewardAnim.title}
                 class="reward-player-media"
                 onError={() => setPlayingRewardAnim(null)}
+              />
+            ) : rewardYoutubeEmbedUrl ? (
+              <iframe
+                title={playingRewardAnim.title}
+                src={rewardYoutubeEmbedUrl}
+                class="reward-player-media reward-player-embed"
+                allow="autoplay; encrypted-media; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
               />
             ) : (
               <video

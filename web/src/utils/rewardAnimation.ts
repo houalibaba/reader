@@ -1,4 +1,4 @@
-import { StorySummary } from '../api/client';
+import type { StorySummary } from '../api/client';
 
 export interface StoryRewardAnimation {
   storyId: string;
@@ -66,6 +66,63 @@ export function sortStoriesNewestFirst(list: StorySummary[]): StorySummary[] {
 
 export function isAnimationImageUrl(url: string): boolean {
   return /\.(gif|webp|apng|png|jpg|jpeg)(\?.*)?$/i.test(url);
+}
+
+function parseYouTubeSeconds(value: string | null): number | null {
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
+  const match = value.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i);
+  if (!match || !match.slice(1).some(Boolean)) return null;
+  const seconds = Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
+  return Number.isSafeInteger(seconds) ? seconds : null;
+}
+
+/** 将 YouTube watch、短链接及 embed/shorts 链接转换为可播放的隐私增强嵌入地址。 */
+export function getYouTubeEmbedUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+
+  const host = parsed.hostname.toLowerCase();
+  const youtubeHosts = new Set([
+    'youtube.com',
+    'www.youtube.com',
+    'm.youtube.com',
+    'youtube-nocookie.com',
+    'www.youtube-nocookie.com'
+  ]);
+  let videoId = '';
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    videoId = parsed.pathname.split('/').filter(Boolean)[0] || '';
+  } else if (youtubeHosts.has(host)) {
+    if (parsed.pathname === '/watch') {
+      videoId = parsed.searchParams.get('v') || '';
+    } else {
+      const pathMatch = parsed.pathname.match(/^\/(?:embed|shorts|live|v)\/([^/]+)/);
+      videoId = pathMatch?.[1] || '';
+    }
+  } else {
+    return null;
+  }
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+
+  const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+  const startValue = parsed.searchParams.get('start') ?? parsed.searchParams.get('t') ?? hashParams.get('t');
+  const start = parseYouTubeSeconds(startValue);
+  const end = parseYouTubeSeconds(parsed.searchParams.get('end'));
+  const embed = new URL(`https://www.youtube-nocookie.com/embed/${videoId}`);
+  if (start !== null) embed.searchParams.set('start', String(start));
+  if (end !== null) embed.searchParams.set('end', String(end));
+  embed.searchParams.set('autoplay', '1');
+  embed.searchParams.set('playsinline', '1');
+  return embed.toString();
 }
 
 /**

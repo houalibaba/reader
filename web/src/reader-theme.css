@@ -943,6 +943,12 @@ html, body {
   display: block;
 }
 
+.reward-player-embed {
+  height: auto;
+  aspect-ratio: 16 / 9;
+  border: 0;
+}
+
 .reward-gallery-list {
   display: flex;
   flex-direction: column;

@@ -15,7 +15,8 @@
   "scripts": {
     "build": "tsc && vite build",
     "dev": "vite",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test scripts/*.test.mjs"
   },
   "type": "module",
   "version": "0.1.0"
