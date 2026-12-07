@@ -8,6 +8,11 @@ export interface PlayResult {
   completed: boolean;
 }
 
+interface PrefetchTask {
+  text: string;
+  language: string;
+}
+
 const STATIC_AUDIO_TIMEOUT_MS = 1500;
 const TTS_AUDIO_TIMEOUT_MS = 900;
 const PREFETCH_TIMEOUT_MS = 5000;
@@ -17,8 +22,13 @@ const MAX_PREFETCH_CACHE_SIZE = 300;
 class ReaderAudioPlayer {
   private currentAudio: HTMLAudioElement | null = null;
   private prefetched = new Set<string>();
-  private pendingQueue: string[] = [];
+  private pendingQueue: PrefetchTask[] = [];
   private activePrefetchWorkers = 0;
+
+  private ttsUrl(text: string, language: string): string {
+    const languageParam = language.toLowerCase().startsWith('en') ? '&lang=en' : '';
+    return `/api/v1/tts?text=${encodeURIComponent(text)}${languageParam}`;
+  }
 
   stop(): void {
     if (this.currentAudio) {
@@ -52,11 +62,11 @@ class ReaderAudioPlayer {
       this.activePrefetchWorkers < MAX_PREFETCH_CONCURRENCY &&
       this.pendingQueue.length > 0
     ) {
-      const text = this.pendingQueue.shift();
-      if (!text) continue;
+      const task = this.pendingQueue.shift();
+      if (!task) continue;
       this.activePrefetchWorkers += 1;
       void this.fetchWithTimeout(
-        `/api/v1/tts?text=${encodeURIComponent(text)}`,
+        this.ttsUrl(task.text, task.language),
         PREFETCH_TIMEOUT_MS
       ).finally(() => {
         this.activePrefetchWorkers = Math.max(0, this.activePrefetchWorkers - 1);
@@ -69,15 +79,17 @@ class ReaderAudioPlayer {
    * Silently pre-warms server-side & browser-side cache for the current sentence and its characters
    * with strict concurrency (2 workers) and per-request network timeout so the router is never saturated.
    */
-  prefetchTexts(texts: string[]): void {
+  prefetchTexts(texts: string[], language = 'zh-CN'): void {
+    const normalizedLanguage = language.toLowerCase().startsWith('en') ? 'en' : 'zh';
     const unique = Array.from(new Set(texts.map((t) => t.trim()).filter(Boolean)));
     if (this.prefetched.size > MAX_PREFETCH_CACHE_SIZE) {
       this.prefetched.clear();
     }
     for (const text of unique) {
-      if (this.prefetched.has(text)) continue;
-      this.prefetched.add(text);
-      this.pendingQueue.push(text);
+      const cacheKey = `${normalizedLanguage}\u0000${text}`;
+      if (this.prefetched.has(cacheKey)) continue;
+      this.prefetched.add(cacheKey);
+      this.pendingQueue.push({ text, language: normalizedLanguage });
     }
     this.pumpPrefetchQueue();
   }
@@ -186,9 +198,14 @@ class ReaderAudioPlayer {
     const startTime = performance.now();
     const cleanText = (fallbackText || '').trim();
 
-    // 服务端 TTS 使用中文词典音源；英文整词直接交给浏览器英语语音，避免被拆成字母音。
+    // English word audio comes from the router so it works even when the device
+    // browser has no installed English speech voice. Web Speech remains a fallback.
     if (language.toLowerCase().startsWith('en')) {
-      return this.speakWithWebSpeech(cleanText, startTime, language);
+      try {
+        return await this.tryPlayAudioUrl(this.ttsUrl(cleanText, language), startTime, TTS_AUDIO_TIMEOUT_MS);
+      } catch {
+        return this.speakWithWebSpeech(cleanText, startTime, language);
+      }
     }
 
     if (audioUrl && audioUrl.trim() !== '') {

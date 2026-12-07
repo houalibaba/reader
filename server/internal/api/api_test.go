@@ -849,3 +849,21 @@ func TestAdminGistPushPromptReturnsLatestPromptAndSyncsGist(t *testing.T) {
 		t.Fatalf("unexpected pushed Gist content metadata: %s", pushedContent)
 	}
 }
+
+func TestTTSAudioCandidatesRespectRequestedLanguage(t *testing.T) {
+	english := ttsAudioCandidates("hello world", "en-US")
+	if len(english) != 2 || !strings.Contains(english[0], "le=eng") || !strings.Contains(english[1], "lan=en") {
+		t.Fatalf("expected English dictionary providers, got %v", english)
+	}
+	if normalizeTTSLanguage("EN-gb") != "en" {
+		t.Fatalf("expected English language normalization, got %q", normalizeTTSLanguage("EN-gb"))
+	}
+
+	chinese := ttsAudioCandidates("你好", "zh-CN")
+	if len(chinese) != 2 || !strings.Contains(chinese[0], "le=zh") || !strings.Contains(chinese[1], "lan=zh") {
+		t.Fatalf("expected Chinese providers, got %v", chinese)
+	}
+	if normalizeTTSLanguage("") != "zh" {
+		t.Fatalf("expected missing language to default to Chinese, got %q", normalizeTTSLanguage(""))
+	}
+}

@@ -88,3 +88,26 @@ func TestSaveUserPreparedImagesEvenDistributionAndSparseIndex(t *testing.T) {
 		t.Fatal("expected overly long identifier to be rejected")
 	}
 }
+
+func TestValidateManifestAllowsWhitespaceSeparatorTokens(t *testing.T) {
+	manifest := &StoryManifest{
+		StoryID:       "story_english_spaces",
+		Title:         "English spaces",
+		VersionID:     "story_english_spaces_v1",
+		VersionNumber: 1,
+		Sentences: []SentenceManifest{{
+			ID:     "sentence_english_spaces",
+			Text:   "Hello world.",
+			Tokens: SegmentAndAnnotate("sentence_english_spaces", "Hello world."),
+		}},
+	}
+
+	if err := ValidateManifest(manifest); err != nil {
+		t.Fatalf("expected whitespace separator tokens to be accepted: %v", err)
+	}
+
+	manifest.Sentences[0].Tokens[0].Character = ""
+	if err := ValidateManifest(manifest); err == nil {
+		t.Fatal("expected a truly empty character token to be rejected")
+	}
+}

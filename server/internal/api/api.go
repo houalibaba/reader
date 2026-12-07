@@ -1109,16 +1109,16 @@ func (s *Server) buildChildStoryPlan(ctx context.Context, childID string) (*chil
 			"weekly_read_count":           weeklyReadCount,
 			"total_read_minutes":          totalReadMinutes,
 			"reading_sessions":            readingSessions,
-		},
-		ReadingScience: map[string]any{
-			"reading_duration_minutes":     10,
-			"target_total_chars_min":       360,
-			"target_total_chars_max":       450,
-			"target_sentences_min":         16,
-			"target_sentences_max":         20,
-			"target_chars_per_sentence":    "18~24",
-			"mastered_ratio_pct":           "90%~92%",
-			"unfamiliar_ratio_pct":         "8%~10%",
+			},
+			ReadingScience: map[string]any{
+				"reading_duration_minutes":     10,
+				"target_total_chars_min":       360,
+				"target_total_chars_max":       450,
+				"target_sentences_min":         16,
+				"target_sentences_max":         20,
+				"target_chars_per_sentence":    "18~24",
+				"mastered_ratio_pct":           "90%~92%",
+				"unfamiliar_ratio_pct":         "8%~10%",
 			"target_unfamiliar_char_budget": totalBudget,
 		},
 		AvailableThemes:       content.BuiltinThemes,
@@ -1417,9 +1417,9 @@ func (s *Server) handleAdminDeleteStory(w http.ResponseWriter, r *http.Request) 
 		_ = os.RemoveAll(storyMediaPath)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted":               storyID,
-		"title":                 title,
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deleted":               storyID,
+			"title":                 title,
 		"preserved_vocab_history": !hardDelete,
 	})
 }
@@ -3247,13 +3247,39 @@ func (s *Server) isRealMediaAudio(audioURL string) bool {
 	return true
 }
 
-func (s *Server) ensureTTSAudioCached(ctx context.Context, text string) (string, string, error) {
+func normalizeTTSLanguage(language string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(language)), "en") {
+		return "en"
+	}
+	return "zh"
+}
+
+func ttsAudioCandidates(text, language string) []string {
+	escaped := url.QueryEscape(text)
+	if normalizeTTSLanguage(language) == "en" {
+		return []string{
+			"https://dict.youdao.com/dictvoice?le=eng&audio=" + escaped,
+			"https://fanyi.baidu.com/gettts?lan=en&spd=4&source=web&text=" + escaped,
+		}
+	}
+	return []string{
+		"https://dict.youdao.com/dictvoice?le=zh&audio=" + escaped,
+		"https://fanyi.baidu.com/gettts?lan=zh&spd=4&source=web&text=" + escaped,
+	}
+}
+
+func (s *Server) ensureTTSAudioCached(ctx context.Context, text, language string) (string, string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" || len([]rune(text)) > 200 {
 		return "", "", errors.New("invalid text")
 	}
 
-	sum := sha256.Sum256([]byte(text))
+	language = normalizeTTSLanguage(language)
+	cacheKey := text
+	if language == "en" {
+		cacheKey = "en\x00" + text
+	}
+	sum := sha256.Sum256([]byte(cacheKey))
 	cacheName := "tts_" + hex.EncodeToString(sum[:8]) + ".mp3"
 	audioDir := filepath.Join(s.cfg.MediaDir(), "audio")
 	_ = os.MkdirAll(audioDir, 0o755)
@@ -3264,11 +3290,7 @@ func (s *Server) ensureTTSAudioCached(ctx context.Context, text string) (string,
 		return mediaURL, cachePath, nil
 	}
 
-	escaped := url.QueryEscape(text)
-	candidates := []string{
-		"https://dict.youdao.com/dictvoice?le=zh&audio=" + escaped,
-		"https://fanyi.baidu.com/gettts?lan=zh&spd=4&source=web&text=" + escaped,
-	}
+	candidates := ttsAudioCandidates(text, language)
 
 	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
@@ -3336,7 +3358,7 @@ func (s *Server) precacheStoryVersionAudio(versionID string) {
 
 	for _, st := range sents {
 		if !s.isRealMediaAudio(st.audioURL) {
-			if mediaURL, _, err := s.ensureTTSAudioCached(ctx, st.text); err == nil {
+			if mediaURL, _, err := s.ensureTTSAudioCached(ctx, st.text, "zh-CN"); err == nil {
 				_, _ = s.db.ExecContext(ctx, "UPDATE story_sentences SET audio_url = ? WHERE id = ?", mediaURL, st.id)
 			}
 		}
@@ -3361,7 +3383,7 @@ func (s *Server) precacheStoryVersionAudio(versionID string) {
 	_ = charRows.Close()
 
 	for _, ch := range chars {
-		if mediaURL, _, err := s.ensureTTSAudioCached(ctx, ch); err == nil {
+		if mediaURL, _, err := s.ensureTTSAudioCached(ctx, ch, "zh-CN"); err == nil {
 			_, _ = s.db.ExecContext(ctx, `
 				UPDATE sentence_tokens
 				SET audio_url = ?
@@ -3408,7 +3430,8 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, cachePath, err := s.ensureTTSAudioCached(r.Context(), text)
+	language := normalizeTTSLanguage(r.URL.Query().Get("lang"))
+	_, cachePath, err := s.ensureTTSAudioCached(r.Context(), text, language)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return

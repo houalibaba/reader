@@ -15,6 +15,7 @@ import {
   resolveStoryAnimationUrl,
   StoryRewardAnimation
 } from '../utils/rewardAnimation';
+import { englishWordsFromTokens } from '../utils/sentenceWords';
 
 interface ReaderPageProps {
   session: ReadingSession;
@@ -203,11 +204,12 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       highlightTimerRef.current = null;
     }
 
-    // 预取当前句与汉字 TTS 音频；英文单词改由浏览器英语语音直接朗读。
+    // 预取当前句、英文整词和汉字 TTS 音频，减少首次点读等待。
     if (currentSentence) {
       const chars = currentSentence.tokens
         .map((t) => t.character)
         .filter(isSingleHanCharacter);
+      audioPlayer.prefetchTexts(englishWordsFromTokens(currentSentence.tokens), 'en-US');
       audioPlayer.prefetchTexts([currentSentence.text, ...chars]);
     }
 

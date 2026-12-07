@@ -287,7 +287,16 @@ func ValidateManifest(m *StoryManifest) error {
 			return fmt.Errorf("sentence[%d] tokens is empty", i)
 		}
 		for j, tok := range s.Tokens {
-			if strings.TrimSpace(tok.Character) == "" || strings.TrimSpace(tok.Pinyin) == "" || strings.TrimSpace(tok.Word) == "" {
+			if tok.Character == "" {
+				return fmt.Errorf("sentence[%d].tokens[%d] missing character, pinyin, or word", i, j)
+			}
+			// SegmentAndAnnotate emits whitespace as a token so the reader can
+			// preserve word boundaries; these separators intentionally have no
+			// pinyin or word annotation.
+			if strings.TrimSpace(tok.Character) == "" {
+				continue
+			}
+			if strings.TrimSpace(tok.Pinyin) == "" || strings.TrimSpace(tok.Word) == "" {
 				return fmt.Errorf("sentence[%d].tokens[%d] missing character, pinyin, or word", i, j)
 			}
 		}
