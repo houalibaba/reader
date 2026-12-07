@@ -10,12 +10,37 @@ const { outputText } = ts.transpileModule(source, {
 const rewardAnimation = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
 
 const videoId = 'KrL0Wu-p7C0';
-const expectedSegment = `https://www.youtube-nocookie.com/embed/${videoId}?start=212&end=327&autoplay=1&playsinline=1`;
+const expectedSegment = `https://www.youtube-nocookie.com/embed/${videoId}?start=212&end=327&enablejsapi=1&autoplay=1&playsinline=1`;
 
 test('converts YouTube embed links and preserves start/end segment parameters', () => {
   assert.equal(
     rewardAnimation.getYouTubeEmbedUrl(`https://www.youtube.com/embed/${videoId}?start=212&end=327`),
     expectedSegment
+  );
+});
+
+test('preserves the Boom Town Gist segment from story animation URL through iframe URL', () => {
+  const gistUrl = 'https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947';
+  const animation = rewardAnimation.buildStoryRewardAnimation({
+    story_id: 'boom-town-outlaw',
+    animation_url: gistUrl
+  });
+
+  assert.equal(animation?.url, gistUrl);
+  assert.ok(animation);
+  assert.equal(
+    rewardAnimation.getYouTubeEmbedUrl(animation.url),
+    'https://www.youtube-nocookie.com/embed/osUZ6MMekGM?start=236&end=947&enablejsapi=1&autoplay=1&playsinline=1'
+  );
+});
+
+test('adds the current site origin so the IFrame API can control the player safely', () => {
+  assert.equal(
+    rewardAnimation.getYouTubeEmbedUrl(
+      `https://www.youtube.com/embed/${videoId}?start=212&end=327`,
+      'https://reader.example'
+    ),
+    `${expectedSegment}&origin=https%3A%2F%2Freader.example`
   );
 });
 

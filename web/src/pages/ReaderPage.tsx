@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiClient, ReadingSession, SentenceToken, StoryVersionDetail } from '../api/client';
 import { audioPlayer } from '../audio/player';
 import { SentenceDisplay } from '../components/SentenceDisplay';
+import { YouTubeSegmentPlayer } from '../components/YouTubeSegmentPlayer';
 import {
   eventQueue,
   QueuedAudioEvent,
@@ -76,7 +77,9 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   const currentSentence = story.sentences[sentenceIndex] || story.sentences[0];
   const totalSentences = Math.max(1, story.sentences.length);
   const progressPct = Math.min(100, Math.max(5, Math.round(((sentenceIndex + 1) / totalSentences) * 100)));
-  const rewardYoutubeEmbedUrl = playingRewardAnim ? getYouTubeEmbedUrl(playingRewardAnim.url) : null;
+  const rewardYoutubeEmbedUrl = playingRewardAnim
+    ? getYouTubeEmbedUrl(playingRewardAnim.url, window.location.origin)
+    : null;
 
   useEffect(() => {
     setLocalPinyinHint(showPinyinHint);
@@ -728,13 +731,10 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
                 onError={() => setPlayingRewardAnim(null)}
               />
             ) : rewardYoutubeEmbedUrl ? (
-              <iframe
+              <YouTubeSegmentPlayer
                 title={playingRewardAnim.title}
                 src={rewardYoutubeEmbedUrl}
-                class="reward-player-media reward-player-embed"
-                allow="autoplay; encrypted-media; picture-in-picture; web-share"
-                referrerPolicy="strict-origin-when-cross-origin"
-                allowFullScreen
+                className="reward-player-media reward-player-embed"
               />
             ) : (
               <video

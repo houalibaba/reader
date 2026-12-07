@@ -80,8 +80,8 @@ function parseYouTubeSeconds(value: string | null): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
-/** 将 YouTube watch、短链接及 embed/shorts 链接转换为可播放的隐私增强嵌入地址。 */
-export function getYouTubeEmbedUrl(url: string): string | null {
+/** 将 YouTube watch、短链接及 embed/shorts 链接转换为可控的隐私增强嵌入地址。 */
+export function getYouTubeEmbedUrl(url: string, origin?: string): string | null {
   let parsed: URL;
   try {
     parsed = new URL(url.trim());
@@ -120,8 +120,10 @@ export function getYouTubeEmbedUrl(url: string): string | null {
   const embed = new URL(`https://www.youtube-nocookie.com/embed/${videoId}`);
   if (start !== null) embed.searchParams.set('start', String(start));
   if (end !== null) embed.searchParams.set('end', String(end));
+  embed.searchParams.set('enablejsapi', '1');
   embed.searchParams.set('autoplay', '1');
   embed.searchParams.set('playsinline', '1');
+  if (origin) embed.searchParams.set('origin', origin);
   return embed.toString();
 }
 
