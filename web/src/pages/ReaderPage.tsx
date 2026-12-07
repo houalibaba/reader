@@ -16,6 +16,7 @@ import {
   StoryRewardAnimation
 } from '../utils/rewardAnimation';
 import { englishWordsFromTokens } from '../utils/sentenceWords';
+import { characterSpeechRequest } from '../utils/pronunciation';
 
 interface ReaderPageProps {
   session: ReadingSession;
@@ -204,13 +205,16 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       highlightTimerRef.current = null;
     }
 
-    // 预取当前句、英文整词和汉字 TTS 音频，减少首次点读等待。
+    // 预取当前句、英文整词、汉字及多音字上下文词 TTS 音频，减少首次点读等待。
     if (currentSentence) {
       const chars = currentSentence.tokens
         .map((t) => t.character)
         .filter(isSingleHanCharacter);
+      const polyphoneWords = currentSentence.tokens
+        .filter((token) => token.is_polyphone)
+        .map((token) => characterSpeechRequest(token).text);
       audioPlayer.prefetchTexts(englishWordsFromTokens(currentSentence.tokens), 'en-US');
-      audioPlayer.prefetchTexts([currentSentence.text, ...chars]);
+      audioPlayer.prefetchTexts([currentSentence.text, ...chars, ...polyphoneWords]);
     }
 
     // 静默预加载下一句插图
@@ -309,9 +313,10 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       });
     }
 
+    const speechRequest = spokenText ? null : characterSpeechRequest(token);
     await audioPlayer.playUrlOrFallback(
-      spokenText ? '' : token.audio_url,
-      spokenText || token.character,
+      spokenText ? '' : speechRequest?.audioUrl,
+      spokenText || speechRequest?.text || token.character,
       spokenText ? 'en-US' : 'zh-CN'
     );
   };
