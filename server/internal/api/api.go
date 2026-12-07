@@ -2400,6 +2400,52 @@ type gistStoryPayload struct {
 	RewardAnimation *gistRewardAnimation `json:"reward_animation"`
 }
 
+func gistStoryAnimationURL(payload gistStoryPayload) string {
+	if payload.RewardAnimation != nil && strings.TrimSpace(payload.RewardAnimation.URL) != "" {
+		return strings.TrimSpace(payload.RewardAnimation.URL)
+	}
+	return strings.TrimSpace(payload.AnimationURL)
+}
+
+func isYouTubeStoryAnimationURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	videoID := ""
+	switch host {
+	case "youtu.be", "www.youtu.be":
+		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+		if len(parts) == 1 {
+			videoID = parts[0]
+		}
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com":
+		if parsed.Path == "/watch" {
+			videoID = parsed.Query().Get("v")
+		} else {
+			parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+			if len(parts) == 2 {
+				switch parts[0] {
+				case "embed", "shorts", "live", "v":
+					videoID = parts[1]
+				}
+			}
+		}
+	default:
+		return false
+	}
+	if len(videoID) != 11 {
+		return false
+	}
+	for _, r := range videoID {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 type gistImportResult struct {
 	Status            string   `json:"status"`
 	Version           string   `json:"version"`
@@ -2627,6 +2673,13 @@ func (s *Server) downloadRemoteStoryAnimation(ctx context.Context, imgClient *ht
 	return fmt.Sprintf("/media/stories/%s/%s", storyID, targetName), targetName, targetPath
 }
 
+func (s *Server) importGistStoryAnimation(ctx context.Context, imgClient *http.Client, storyID, rawAnimURL string) (mediaURL, targetName, targetPath string) {
+	if isYouTubeStoryAnimationURL(rawAnimURL) {
+		return strings.TrimSpace(rawAnimURL), "", ""
+	}
+	return s.downloadRemoteStoryAnimation(ctx, imgClient, storyID, rawAnimURL)
+}
+
 func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport bool) (*gistImportResult, error) {
 	// 入口处先校验外接盘挂载标记与磁盘空间（覆盖手动拉取与凌晨 3 点定时任务），防止外接盘缺失时写入路由器闪存
 	if statusCode, storageErr := s.verifyStorageWritable(); storageErr != nil {
@@ -2766,19 +2819,35 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 		`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingVersionID)
 		if err == nil && existingID != "" {
 			var existingImageURLs []string
-			if existingVersionID != "" {
-				rows, qErr := s.db.QueryContext(ctx, "SELECT COALESCE(image_url, '') FROM story_sentences WHERE version_id = ? ORDER BY sequence_index ASC", existingVersionID)
-				if qErr == nil {
+				if existingVersionID != "" {
+					rows, qErr := s.db.QueryContext(ctx, "SELECT COALESCE(image_url, '') FROM story_sentences WHERE version_id = ? ORDER BY sequence_index ASC", existingVersionID)
+					if qErr == nil {
 					for rows.Next() {
 						var iu string
 						if rows.Scan(&iu) == nil {
 							existingImageURLs = append(existingImageURLs, iu)
 						}
 					}
-					_ = rows.Close()
+						_ = rows.Close()
+					}
 				}
-			}
-			return &gistImportResult{
+				remoteAnimURL := gistStoryAnimationURL(payload)
+				if remoteAnimURL != "" && remoteAnimURL != existingAnimURL {
+					mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, s.newSSRFProtectedImageClient(), existingID, remoteAnimURL)
+					if mediaURL != "" {
+						if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, existingID); dbErr != nil {
+							if targetPath != "" {
+								_ = os.Remove(targetPath)
+							}
+						} else {
+							existingAnimURL = mediaURL
+							if targetName != "" {
+								removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", existingID), targetName)
+							}
+						}
+					}
+				}
+				return &gistImportResult{
 				Status:            "already_imported",
 				Version:           verStr,
 				ImportedStoryID:   existingID,
@@ -2938,19 +3007,20 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 		return nil, err
 	}
 
-	remoteAnimURL := strings.TrimSpace(payload.AnimationURL)
-	if payload.RewardAnimation != nil && strings.TrimSpace(payload.RewardAnimation.URL) != "" {
-		remoteAnimURL = strings.TrimSpace(payload.RewardAnimation.URL)
-	}
+	remoteAnimURL := gistStoryAnimationURL(payload)
 	localAnimURL := ""
 	if remoteAnimURL != "" {
-		mediaURL, targetName, targetPath := s.downloadRemoteStoryAnimation(ctx, imgClient, manifest.StoryID, remoteAnimURL)
+		mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, imgClient, manifest.StoryID, remoteAnimURL)
 		if mediaURL != "" {
 			if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, manifest.StoryID); dbErr != nil {
-				_ = os.Remove(targetPath)
+				if targetPath != "" {
+					_ = os.Remove(targetPath)
+				}
 			} else {
 				localAnimURL = mediaURL
-				removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", manifest.StoryID), targetName)
+				if targetName != "" {
+					removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", manifest.StoryID), targetName)
+				}
 			}
 		}
 	}

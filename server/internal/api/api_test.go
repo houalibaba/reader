@@ -934,6 +934,83 @@ func TestPatchChildProfilePreservesReadingAndRecognitionHistory(t *testing.T) {
 	}
 }
 
+func TestIsYouTubeStoryAnimationURL(t *testing.T) {
+	valid := []string{
+		"https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947",
+		"https://youtube.com/watch?v=osUZ6MMekGM&t=236",
+		"https://youtu.be/osUZ6MMekGM?start=236",
+		"https://www.youtube-nocookie.com/embed/osUZ6MMekGM",
+	}
+	for _, rawURL := range valid {
+		if !isYouTubeStoryAnimationURL(rawURL) {
+			t.Errorf("expected valid YouTube animation URL to be recognized: %q", rawURL)
+		}
+	}
+	invalid := []string{
+		"https://youtube.com.evil.example/embed/osUZ6MMekGM",
+		"https://youtube.com/embed/not-a-valid-id",
+		"https://cdn.example/video.mp4",
+		"http://youtube.com/embed/osUZ6MMekGM",
+		"https://youtu.be/",
+	}
+	for _, rawURL := range invalid {
+		if isYouTubeStoryAnimationURL(rawURL) {
+			t.Errorf("expected non-YouTube or invalid URL to be rejected: %q", rawURL)
+		}
+	}
+}
+
+func TestGistPullUpdatesAnimationForAlreadyImportedYouTubeStory(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	markerPath := filepath.Join(srv.cfg.DataDir, config.MountMarkerFile)
+	if err := os.WriteFile(markerPath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write mount marker: %v", err)
+	}
+	const version = "20261206231630"
+	const storyID = "story_animation_existing"
+	const animationURL = "https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947"
+	seedTestStory(t, srv, storyID)
+	if _, err := srv.db.Exec(`UPDATE stories SET description = ? WHERE id = ?`, "[GistVersion:"+version+"]", storyID); err != nil {
+		t.Fatalf("tag existing story: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_animation_existing', ?, 1, '测试故事。', 'animation-checksum', 'published')`, storyID); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sentence_animation_existing', 'version_animation_existing', 0, '测试故事。')`); err != nil {
+		t.Fatalf("seed story sentence: %v", err)
+	}
+
+	mockGist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files": map[string]any{
+				"next_story.json": map[string]any{
+					"content": `{"version":"20261206231630","story_id":"story_animation_existing","title":"Boom Town 的侠盗","sentences":["测试故事。"],"animation_url":"https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947"}`,
+				},
+			},
+		})
+	}))
+	defer mockGist.Close()
+	srv.gistAPIBaseURL = mockGist.URL
+
+	result, err := srv.pullAndImportStoryFromGist(context.Background(), false)
+	if err != nil {
+		t.Fatalf("pull existing Gist story: %v", err)
+	}
+	if result.Status != "already_imported" || result.AnimationURL != animationURL {
+		t.Fatalf("expected existing story result to include YouTube animation URL, got %+v", result)
+	}
+	var storedURL string
+	if err := srv.db.QueryRow(`SELECT animation_url FROM stories WHERE id = ?`, storyID).Scan(&storedURL); err != nil {
+		t.Fatalf("query stored animation URL: %v", err)
+	}
+	if storedURL != animationURL {
+		t.Fatalf("expected YouTube URL to be stored unchanged, got %q", storedURL)
+	}
+	if _, err := os.Stat(filepath.Join(srv.cfg.MediaDir(), "stories", storyID)); !os.IsNotExist(err) {
+		t.Fatalf("expected YouTube animation URL to be stored without downloading media; stat error=%v", err)
+	}
+}
+
 func TestPatchChildProfileValidatesFieldsAndUnknownChild(t *testing.T) {
 	srv := newTestServer(t, "1234")
 	handler := srv.Routes()
