@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -231,6 +232,7 @@ class TestChineseAdaptiveReaderE2E(unittest.TestCase):
 
 
         # 6e. Verify Story Plan Prompt includes ALL mastered characters (no truncation) + Forgetting Curve + 10-min ratio
+        recent_seen_at = datetime.now(timezone.utc).isoformat()
         synthetic_vocab = [
             {
                 "character": ch,
@@ -238,7 +240,7 @@ class TestChineseAdaptiveReaderE2E(unittest.TestCase):
                 "exposure_count": 6,
                 "helped_view_count": 0,
                 "help_count": 0,
-                "last_seen_at": "2026-11-13T07:00:00Z",
+                "last_seen_at": recent_seen_at,
                 "estimated_status": "likely_familiar",
             }
             for ch in ["小", "熊", "来", "到", "一", "条", "边", "看", "着", "的", "地", "说", "前", "面", "有"]
