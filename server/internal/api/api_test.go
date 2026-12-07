@@ -867,3 +867,89 @@ func TestTTSAudioCandidatesRespectRequestedLanguage(t *testing.T) {
 		t.Fatalf("expected missing language to default to Chinese, got %q", normalizeTTSLanguage(""))
 	}
 }
+
+func TestPatchChildProfilePreservesReadingAndRecognitionHistory(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seed := []string{
+		`INSERT INTO stories (id, title, theme, description, cover_url, status) VALUES ('profile_story', '测试故事', '探索', '', '', 'published')`,
+		`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum) VALUES ('profile_version', 'profile_story', 1, '学习记录测试', 'profile-checksum')`,
+		`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('profile_sentence', 'profile_version', 0, '认识汉字。')`,
+		`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index) VALUES ('profile_token', 'profile_sentence', 0, '认', 'rèn', '认识', 0)`,
+		`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status, current_sentence_index) VALUES ('profile_session', 'child_default_liuliu', 'profile_version', 'solo', 'completed', 1)`,
+		`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, exited_at, dwell_time_ms) VALUES ('profile_view', 'profile_session', 'profile_sentence', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', 60000)`,
+		`INSERT INTO character_events (id, sentence_view_id, token_id, character, pinyin_played) VALUES ('profile_event', 'profile_view', 'profile_token', '认', 'rèn')`,
+	}
+	for _, statement := range seed {
+		if _, err := srv.db.Exec(statement); err != nil {
+			t.Fatalf("seed profile history: %v", err)
+		}
+	}
+
+	handler := srv.Routes()
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/children/child_default_liuliu", strings.NewReader(`{"name":"侯郡博","avatar":"minecraft-jesse"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var profile struct {
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		Avatar        string `json:"avatar"`
+		LearningStage string `json:"learning_stage"`
+		CreatedAt     string `json:"created_at"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &profile); err != nil {
+		t.Fatalf("decode profile response: %v", err)
+	}
+	if profile.ID != "child_default_liuliu" || profile.Name != "侯郡博" || profile.Avatar != "minecraft-jesse" {
+		t.Fatalf("unexpected updated profile: %+v", profile)
+	}
+	if profile.LearningStage != "学龄前/一年级" {
+		t.Fatalf("expected learning stage to remain unchanged, got %q", profile.LearningStage)
+	}
+
+	var sessionID, childID, eventID, character, pinyin string
+	var sentenceIndex, sessionCount, eventCount int
+	if err := srv.db.QueryRow(`
+		SELECT rs.id, rs.child_id, rs.current_sentence_index, ce.id, ce.character, ce.pinyin_played
+		FROM reading_sessions rs
+		JOIN sentence_views sv ON sv.session_id = rs.id
+		JOIN character_events ce ON ce.sentence_view_id = sv.id
+		WHERE rs.id = 'profile_session'
+	`).Scan(&sessionID, &childID, &sentenceIndex, &eventID, &character, &pinyin); err != nil {
+		t.Fatalf("query preserved history: %v", err)
+	}
+	if sessionID != "profile_session" || childID != "child_default_liuliu" || sentenceIndex != 1 || eventID != "profile_event" || character != "认" || pinyin != "rèn" {
+		t.Fatalf("reading or recognition history changed: session=%q child=%q index=%d event=%q character=%q pinyin=%q", sessionID, childID, sentenceIndex, eventID, character, pinyin)
+	}
+	if err := srv.db.QueryRow(`SELECT COUNT(*) FROM reading_sessions WHERE child_id = 'child_default_liuliu'`).Scan(&sessionCount); err != nil {
+		t.Fatalf("count preserved sessions: %v", err)
+	}
+	if err := srv.db.QueryRow(`SELECT COUNT(*) FROM character_events ce JOIN sentence_views sv ON sv.id = ce.sentence_view_id JOIN reading_sessions rs ON rs.id = sv.session_id WHERE rs.child_id = 'child_default_liuliu'`).Scan(&eventCount); err != nil {
+		t.Fatalf("count preserved recognition events: %v", err)
+	}
+	if sessionCount != 1 || eventCount != 1 {
+		t.Fatalf("expected one preserved reading session and recognition event, got sessions=%d events=%d", sessionCount, eventCount)
+	}
+}
+
+func TestPatchChildProfileValidatesFieldsAndUnknownChild(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	handler := srv.Routes()
+	for _, test := range []struct {
+		path string
+		body string
+		want int
+	}{
+		{path: "/api/v1/children/child_default_liuliu", body: `{"name":"  ","avatar":"minecraft-jesse"}`, want: http.StatusBadRequest},
+		{path: "/api/v1/children/missing-child", body: `{"name":"侯郡博","avatar":"minecraft-jesse"}`, want: http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodPatch, test.path, strings.NewReader(test.body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != test.want {
+			t.Errorf("PATCH %s: expected status %d, got %d: %s", test.path, test.want, rec.Code, rec.Body.String())
+		}
+	}
+}

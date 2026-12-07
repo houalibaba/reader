@@ -239,6 +239,149 @@ body {
   border-color: var(--primary);
 }
 
+.profile-edit-trigger {
+  min-height: 36px;
+}
+
+.profile-avatar-emoji {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35em;
+  line-height: 1;
+}
+
+.profile-avatar-emoji.large {
+  min-height: 40px;
+  font-size: 2.25rem;
+}
+
+.profile-avatar-character {
+  display: inline-block;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  image-rendering: pixelated;
+  vertical-align: middle;
+}
+
+.profile-avatar-character.large {
+  width: 40px;
+  height: 40px;
+}
+
+.profile-editor-dialog {
+  width: min(460px, calc(100vw - 24px));
+  max-height: min(90vh, 760px);
+  overflow: auto;
+  padding: 0;
+  border: 2px solid var(--border-soft);
+  border-radius: 20px;
+  color: var(--text-main);
+  background: var(--surface-card);
+  box-shadow: 0 20px 60px rgba(29, 45, 39, 0.24);
+}
+
+.profile-editor-dialog::backdrop {
+  background: rgba(22, 33, 29, 0.48);
+}
+
+.profile-editor-content {
+  padding: 22px;
+}
+
+.profile-editor-content h2 {
+  margin: 0 0 6px;
+  font-size: 1.3rem;
+}
+
+.profile-editor-note {
+  margin: 0 0 18px;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.profile-editor-field {
+  display: block;
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+  font-weight: 600;
+}
+
+.profile-editor-field > span,
+.profile-avatar-fieldset legend {
+  display: block;
+  margin-bottom: 7px;
+  font-weight: 700;
+}
+
+.profile-editor-input {
+  width: 100%;
+  min-height: 42px;
+  font-family: inherit;
+}
+
+.profile-avatar-options {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 14px;
+}
+
+.profile-avatar-option {
+  display: flex;
+  min-height: 78px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 4px;
+  border: 2px solid var(--border-soft);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--text-main);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.82rem;
+}
+
+.profile-avatar-option.selected {
+  border-color: var(--primary);
+  background: #eef7f0;
+  box-shadow: 0 0 0 2px rgba(45, 106, 79, 0.12);
+}
+
+.profile-editor-custom-avatar {
+  display: block;
+  font-size: 0.88rem;
+}
+
+.profile-editor-custom-avatar > span {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.profile-editor-error {
+  margin: 0 0 12px;
+  color: #a12b2b;
+  font-size: 0.9rem;
+}
+
+.profile-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.profile-editor-actions button {
+  min-height: 42px;
+  padding-inline: 16px;
+}
+
 .story-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));

@@ -288,7 +288,7 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 			req.ID = newID("child")
 		}
 		if req.Avatar == "" {
-			req.Avatar = "🐻"
+			req.Avatar = "minecraft-jesse"
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		_, err := s.db.ExecContext(r.Context(), `
@@ -320,6 +320,52 @@ func (s *Server) handleChildSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	childID := parts[0]
+	if len(parts) == 1 && r.Method == http.MethodPatch {
+		var req struct {
+			Name   string `json:"name"`
+			Avatar string `json:"avatar"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.Avatar = strings.TrimSpace(req.Avatar)
+		if req.Name == "" || req.Avatar == "" {
+			writeError(w, http.StatusBadRequest, "name and avatar are required")
+			return
+		}
+		if len([]rune(req.Name)) > 50 || len([]rune(req.Avatar)) > 80 {
+			writeError(w, http.StatusBadRequest, "name or avatar is too long")
+			return
+		}
+		if _, err := s.db.ExecContext(r.Context(), `
+			UPDATE children SET name = ?, avatar = ?, updated_at = ? WHERE id = ?
+		`, req.Name, req.Avatar, time.Now().UTC().Format(time.RFC3339), childID); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		var profile struct {
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			Avatar        string `json:"avatar"`
+			LearningStage string `json:"learning_stage"`
+			CreatedAt     string `json:"created_at"`
+		}
+		if err := s.db.QueryRowContext(r.Context(), `
+			SELECT id, name, COALESCE(avatar, ''), COALESCE(learning_stage, ''), created_at
+			FROM children WHERE id = ?
+		`, childID).Scan(&profile.ID, &profile.Name, &profile.Avatar, &profile.LearningStage, &profile.CreatedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "child not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, profile)
+		return
+	}
 
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		s.requireGuardianPIN(func(w http.ResponseWriter, r *http.Request) {

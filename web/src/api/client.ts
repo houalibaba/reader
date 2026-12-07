@@ -211,6 +211,17 @@ export const apiClient = {
     return res.json();
   },
 
+  async updateChildProfile(childId: string, payload: { name: string; avatar: string }): Promise<ChildProfile> {
+    const res = await fetch(`/api/v1/children/${encodeURIComponent(childId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  },
+
   async deleteChild(pin: string, childId: string): Promise<{ deleted: string }> {
     const res = await fetch(`/api/v1/children/${encodeURIComponent(childId)}`, {
       method: 'DELETE',

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS children (
 
 -- 默认种子儿童档案（防止首次安装未手动建档时点击“开始阅读”无反应）
 INSERT OR IGNORE INTO children (id, name, avatar, learning_stage)
-VALUES ('child_default_liuliu', '六六', '🐻', '学龄前/一年级');
+VALUES ('child_default_liuliu', '六六', 'minecraft-jesse', '学龄前/一年级');
 
 -- 2. 基础汉字表 (characters - 预留字频与先验资料，不固定单一读音)
 CREATE TABLE IF NOT EXISTS characters (

@@ -20,6 +20,112 @@ import './styles.css';
 import './reader-theme.css';
 import './admin-theme.css';
 
+const PROFILE_AVATARS = [
+  { value: 'minecraft-jesse', label: 'Jesse', skin: '#e8b893', hair: '#513a2e', shirt: '#ad5142' },
+  { value: 'minecraft-petra', label: 'Petra', skin: '#d7a477', hair: '#bd693b', shirt: '#5d5941' },
+  { value: 'minecraft-axel', label: 'Axel', skin: '#d9a27b', hair: '#94482f', shirt: '#7e493d' },
+  { value: 'minecraft-olivia', label: 'Olivia', skin: '#9a5d46', hair: '#211b20', shirt: '#66517d' },
+  { value: 'minecraft-lukas', label: 'Lukas', skin: '#efc49a', hair: '#d8bd79', shirt: '#4c82a4' },
+  { value: 'minecraft-ivor', label: 'Ivor', skin: '#e4c9a7', hair: '#ab8a43', shirt: '#586a46' },
+  { value: 'minecraft-gabriel', label: 'Gabriel', skin: '#87513e', hair: '#211d20', shirt: '#596c79' },
+  { value: 'minecraft-soren', label: 'Soren', skin: '#d8bda1', hair: '#64615a', shirt: '#70635c' },
+  { value: 'minecraft-ellegaard', label: 'Ellegaard', skin: '#d8a881', hair: '#50372f', shirt: '#6c5f82' },
+  { value: 'minecraft-magnus', label: 'Magnus', skin: '#e3b28e', hair: '#ab4d32', shirt: '#4b3a3c' },
+  { value: 'minecraft-aiden', label: 'Aiden', skin: '#d9a37c', hair: '#50372e', shirt: '#776653' },
+  { value: 'minecraft-steve', label: 'Steve', skin: '#c9916c', hair: '#392c29', shirt: '#39a5a2' },
+  { value: 'minecraft-alex', label: 'Alex', skin: '#efbd91', hair: '#c87332', shirt: '#5d8c45' },
+  { value: 'minecraft-reuben', label: 'Reuben', kind: 'pig', skin: '#eea5a0' },
+  { value: 'minecraft-creeper', label: '苦力怕', kind: 'creeper' },
+  { value: 'minecraft-enderman', label: '末影人', kind: 'enderman' },
+  { value: 'minecraft-zombie', label: '僵尸', kind: 'zombie', skin: '#6fa66b', hair: '#405f51', shirt: '#426eab' }
+];
+
+const LEGACY_AVATAR_MAP: Record<string, string> = {
+  '🐻': 'minecraft-jesse',
+  '🐼': 'minecraft-petra',
+  '🐱': 'minecraft-olivia',
+  '🐰': 'minecraft-lukas',
+  '🦊': 'minecraft-axel',
+  '⭐': 'minecraft-gabriel'
+};
+
+function normalizeAvatar(avatar: string): string {
+  return LEGACY_AVATAR_MAP[avatar] || avatar;
+}
+
+function AvatarMark({ avatar, large = false }: { avatar: string; large?: boolean }) {
+  const character = PROFILE_AVATARS.find((choice) => choice.value === normalizeAvatar(avatar));
+  const sizeClass = `profile-avatar-character ${large ? 'large' : ''}`;
+  if (!character) {
+    return <span class={`profile-avatar-emoji ${large ? 'large' : ''}`} aria-hidden="true">{avatar || 'minecraft-jesse'}</span>;
+  }
+  if (character.kind === 'creeper') {
+    return (
+      <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label={character.label}>
+        <title>{character.label}</title>
+        <rect x="5" y="3" width="22" height="25" fill="#62a94d" />
+        <rect x="8" y="6" width="5" height="5" fill="#76bb5e" />
+        <rect x="20" y="4" width="5" height="4" fill="#498a3c" />
+        <rect x="7" y="17" width="4" height="4" fill="#4f8c40" />
+        <rect x="22" y="13" width="4" height="6" fill="#78ba5e" />
+        <rect x="11" y="11" width="3" height="6" fill="#15251a" />
+        <rect x="18" y="11" width="3" height="6" fill="#15251a" />
+        <rect x="14" y="17" width="4" height="6" fill="#15251a" />
+        <rect x="11" y="22" width="10" height="4" fill="#15251a" />
+      </svg>
+    );
+  }
+  if (character.kind === 'enderman') {
+    return (
+      <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label={character.label}>
+        <title>{character.label}</title>
+        <rect x="8" y="2" width="16" height="28" fill="#211c2c" />
+        <rect x="10" y="4" width="12" height="20" fill="#30283e" />
+        <rect x="10" y="12" width="5" height="2" fill="#d985ff" />
+        <rect x="17" y="12" width="5" height="2" fill="#d985ff" />
+        <rect x="11" y="13" width="3" height="1" fill="#f0b0ff" />
+        <rect x="18" y="13" width="3" height="1" fill="#f0b0ff" />
+      </svg>
+    );
+  }
+  if (character.kind === 'pig') {
+    return (
+      <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label={character.label}>
+        <title>{character.label}（Minecraft：故事模式）</title>
+        <rect x="7" y="4" width="18" height="21" fill={character.skin} />
+        <rect x="5" y="6" width="5" height="6" fill="#d98482" />
+        <rect x="22" y="6" width="5" height="6" fill="#d98482" />
+        <rect x="11" y="10" width="3" height="3" fill="#302528" />
+        <rect x="19" y="10" width="3" height="3" fill="#302528" />
+        <rect x="12" y="15" width="8" height="5" fill="#d88180" />
+        <rect x="14" y="16" width="2" height="2" fill="#754a4a" />
+        <rect x="18" y="16" width="2" height="2" fill="#754a4a" />
+        <rect x="6" y="23" width="20" height="5" fill="#a13f37" />
+      </svg>
+    );
+  }
+  const skin = character.kind === 'zombie' ? '#6fa66b' : character.skin || '#e8b893';
+  const hair = character.kind === 'zombie' ? '#405f51' : character.hair || '#513a2e';
+  const shirt = character.kind === 'zombie' ? '#426eab' : character.shirt || '#ad5142';
+  return (
+    <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label={`${character.label}（Minecraft）`}>
+      <title>{character.label}（Minecraft）</title>
+      <rect x="7" y="3" width="18" height="5" fill={hair} />
+      <rect x="5" y="7" width="4" height="11" fill={hair} />
+      <rect x="23" y="7" width="4" height="8" fill={hair} />
+      <rect x="8" y="8" width="16" height="14" fill={skin} />
+      <rect x="8" y="7" width="16" height="3" fill={hair} />
+      <rect x="11" y="13" width="3" height="2" fill="#273039" />
+      <rect x="19" y="13" width="3" height="2" fill="#273039" />
+      <rect x="14" y="17" width="4" height="2" fill="#a65d50" />
+      <rect x="12" y="22" width="8" height="3" fill={skin} />
+      <rect x="5" y="25" width="22" height="7" fill={shirt} />
+      <rect x="14" y="25" width="4" height="7" fill="#344b51" />
+      {character.value === 'minecraft-ivor' && <rect x="13" y="18" width="6" height="2" fill="#f0e6d2" />}
+    </svg>
+  );
+}
+
 export function App() {
   const [children, setChildren] = useState<ChildProfile[]>([]);
   const [activeChild, setActiveChild] = useState<ChildProfile | null>(null);
@@ -38,6 +144,12 @@ export function App() {
   // 1 对 1 专属动画播放弹窗（仅在故事卡片上对该篇已解锁动画展示入口）
   const [playingStoryAnim, setPlayingStoryAnim] = useState<StoryRewardAnimation | null>(null);
   const animDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [showProfileEditor, setShowProfileEditor] = useState<boolean>(false);
+  const [profileName, setProfileName] = useState<string>('');
+  const [profileAvatar, setProfileAvatar] = useState<string>('minecraft-jesse');
+  const [profileError, setProfileError] = useState<string>('');
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const profileDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const sortedStories = useMemo(() => sortStoriesNewestFirst(stories), [stories]);
   const unlockedStoryIds = useMemo(
@@ -61,6 +173,16 @@ export function App() {
     }
   }, [playingStoryAnim]);
 
+  useEffect(() => {
+    const dialog = profileDialogRef.current;
+    if (!dialog) return;
+    if (showProfileEditor) {
+      if (!dialog.open && typeof dialog.showModal === 'function') dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [showProfileEditor]);
+
   const loadInitialData = async (selectedChildId?: string) => {
     try {
       setErrorMsg('');
@@ -68,7 +190,7 @@ export function App() {
       if (kids.length === 0) {
         const defaultChild = await apiClient.createChild({
           name: '六六',
-          avatar: '🐻',
+          avatar: 'minecraft-jesse',
           learning_stage: '学龄前/一年级'
         });
         kids = [defaultChild];
@@ -106,13 +228,42 @@ export function App() {
     try {
       const created = await apiClient.createChild({
         name: newChildName.trim(),
-        avatar: '🐼',
+        avatar: 'minecraft-jesse',
         learning_stage: '学龄前/一年级'
       });
       setNewChildName('');
       await loadInitialData(created.id);
     } catch (err: any) {
       setErrorMsg(`创建儿童档案失败：${err.message || String(err)}`);
+    }
+  };
+
+  const handleSaveProfile = async (e: Event) => {
+    e.preventDefault();
+    if (!activeChild) return;
+    const name = profileName.trim();
+    if (!name) {
+      setProfileError('请填写读者姓名。');
+      return;
+    }
+    if (!profileAvatar.trim()) {
+      setProfileError('请选择或输入一个头像。');
+      return;
+    }
+    setSavingProfile(true);
+    setProfileError('');
+    try {
+      const updated = await apiClient.updateChildProfile(activeChild.id, {
+        name,
+        avatar: profileAvatar.trim()
+      });
+      setChildren((current) => current.map((kid) => kid.id === updated.id ? updated : kid));
+      setActiveChild(updated);
+      setShowProfileEditor(false);
+    } catch (err: any) {
+      setProfileError(`保存失败：${err.message || String(err)}`);
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -124,7 +275,7 @@ export function App() {
       if (!readerChild) {
         readerChild = await apiClient.createChild({
           name: '六六',
-          avatar: '🐻',
+          avatar: 'minecraft-jesse',
           learning_stage: '学龄前/一年级'
         });
         setChildren((prev) => [...prev, readerChild!]);
@@ -220,10 +371,25 @@ export function App() {
               class={`child-chip ${activeChild?.id === kid.id ? 'active' : ''}`}
               onClick={() => setActiveChild(kid)}
             >
-              <span>{kid.avatar || '🐻'}</span>
+              <AvatarMark avatar={kid.avatar || 'minecraft-jesse'} />
               <span>{kid.name}</span>
             </button>
           ))}
+
+          {activeChild && (
+            <button
+              type="button"
+              class="btn-small profile-edit-trigger"
+              onClick={() => {
+                setProfileName(activeChild.name);
+                setProfileAvatar(normalizeAvatar(activeChild.avatar || 'minecraft-jesse'));
+                setProfileError('');
+                setShowProfileEditor(true);
+              }}
+            >
+              编辑当前档案
+            </button>
+          )}
 
           <form class="inline-add-child" onSubmit={handleCreateChild}>
             <input
@@ -406,6 +572,77 @@ export function App() {
             </button>
           </div>
         )}
+      </dialog>
+
+      <dialog
+        ref={profileDialogRef}
+        class="profile-editor-dialog"
+        aria-labelledby="profile-editor-title"
+        onClick={(e) => {
+          if (e.target === profileDialogRef.current && !savingProfile) setShowProfileEditor(false);
+        }}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!savingProfile) setShowProfileEditor(false);
+        }}
+      >
+        <form class="profile-editor-content" onSubmit={(e) => void handleSaveProfile(e)}>
+          <h2 id="profile-editor-title">编辑读者档案</h2>
+          <p class="profile-editor-note">只更新显示名称和头像，不会更改阅读或识字记录。</p>
+
+          <label class="profile-editor-field">
+            <span>读者姓名</span>
+            <input
+              class="input-field profile-editor-input"
+              type="text"
+              value={profileName}
+              maxLength={50}
+              autoComplete="name"
+              onInput={(e) => setProfileName((e.target as HTMLInputElement).value)}
+              required
+            />
+          </label>
+
+          <fieldset class="profile-editor-field profile-avatar-fieldset">
+            <legend>选择头像</legend>
+            <div class="profile-avatar-options">
+              {PROFILE_AVATARS.map((choice) => (
+                <button
+                  key={choice.value}
+                  type="button"
+                  class={`profile-avatar-option ${profileAvatar === choice.value ? 'selected' : ''}`}
+                  aria-pressed={profileAvatar === choice.value}
+                  onClick={() => setProfileAvatar(choice.value)}
+                >
+                  <AvatarMark avatar={choice.value} large />
+                  <span>{choice.label}</span>
+                </button>
+              ))}
+            </div>
+            <label class="profile-editor-custom-avatar">
+              <span>或输入表情 / 自定义头像标识</span>
+              <input
+                class="input-field profile-editor-input"
+                type="text"
+                value={PROFILE_AVATARS.some((choice) => choice.value === profileAvatar) ? '' : profileAvatar}
+                placeholder="例如：🌈"
+                maxLength={80}
+                onInput={(e) => setProfileAvatar((e.target as HTMLInputElement).value)}
+              />
+            </label>
+          </fieldset>
+
+          {profileError && <p class="profile-editor-error" role="alert">{profileError}</p>}
+
+          <div class="profile-editor-actions">
+            <button type="button" class="btn-secondary" disabled={savingProfile} onClick={() => setShowProfileEditor(false)}>
+              取消
+            </button>
+            <button type="submit" class="btn-primary" disabled={savingProfile}>
+              {savingProfile ? '保存中…' : '保存档案'}
+            </button>
+          </div>
+        </form>
       </dialog>
     </div>
   );
