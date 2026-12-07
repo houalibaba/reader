@@ -135,7 +135,7 @@ class ReaderAudioPlayer {
     });
   }
 
-  private speakWithWebSpeech(text: string, startTime: number): Promise<PlayResult> {
+  private speakWithWebSpeech(text: string, startTime: number, language = 'zh-CN'): Promise<PlayResult> {
     if (!('speechSynthesis' in window) || !text) {
       return Promise.resolve({ durationMs: 350, completed: true });
     }
@@ -157,16 +157,16 @@ class ReaderAudioPlayer {
           window.speechSynthesis.resume();
         }
         const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = 'zh-CN';
+        utter.lang = language;
         utter.rate = 0.88;
         const voices = window.speechSynthesis.getVoices?.() || [];
-        const zhVoice =
-          voices.find((v) => v.lang === 'zh-CN' || v.lang === 'zh_CN') ||
-          voices.find(
-            (v) => v.lang.toLowerCase().startsWith('zh') || v.lang.toLowerCase().includes('cmn')
-          );
-        if (zhVoice) {
-          utter.voice = zhVoice;
+        const normalizedLanguage = language.toLowerCase().replace('_', '-');
+        const languagePrefix = normalizedLanguage.split('-')[0];
+        const matchingVoice =
+          voices.find((voice) => voice.lang.toLowerCase().replace('_', '-') === normalizedLanguage) ||
+          voices.find((voice) => voice.lang.toLowerCase().startsWith(languagePrefix));
+        if (matchingVoice) {
+          utter.voice = matchingVoice;
         }
         utter.onend = () => done(true);
         utter.onerror = () => done(false);
@@ -177,10 +177,19 @@ class ReaderAudioPlayer {
     });
   }
 
-  async playUrlOrFallback(audioUrl: string | undefined, fallbackText: string): Promise<PlayResult> {
+  async playUrlOrFallback(
+    audioUrl: string | undefined,
+    fallbackText: string,
+    language = 'zh-CN'
+  ): Promise<PlayResult> {
     this.stop();
     const startTime = performance.now();
     const cleanText = (fallbackText || '').trim();
+
+    // 服务端 TTS 使用中文词典音源；英文整词直接交给浏览器英语语音，避免被拆成字母音。
+    if (language.toLowerCase().startsWith('en')) {
+      return this.speakWithWebSpeech(cleanText, startTime, language);
+    }
 
     if (audioUrl && audioUrl.trim() !== '') {
       try {
@@ -201,7 +210,7 @@ class ReaderAudioPlayer {
       }
     }
 
-    return this.speakWithWebSpeech(cleanText, startTime);
+    return this.speakWithWebSpeech(cleanText, startTime, language);
   }
 }
 

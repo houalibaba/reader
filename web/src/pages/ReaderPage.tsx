@@ -26,6 +26,10 @@ interface ReaderPageProps {
 function makeUUID(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 }
+function isSingleHanCharacter(value: string): boolean {
+  const characters = Array.from(value);
+  return characters.length === 1 && /\p{Script=Han}/u.test(characters[0]);
+}
 
 // 拼音与词语提示持续显示 10.5 秒
 const PINYIN_DISPLAY_DURATION_MS = 10500;
@@ -199,12 +203,11 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       highlightTimerRef.current = null;
     }
 
-    // 预取当前句与单字 TTS 音频，实现点击零延迟发音
+    // 预取当前句与汉字 TTS 音频；英文单词改由浏览器英语语音直接朗读。
     if (currentSentence) {
-      const punct = new Set(['，', '。', '！', '？', '、', '：', '；', '“', '”', '‘', '’', '（', '）']);
       const chars = currentSentence.tokens
         .map((t) => t.character)
-        .filter((ch) => !punct.has(ch));
+        .filter(isSingleHanCharacter);
       audioPlayer.prefetchTexts([currentSentence.text, ...chars]);
     }
 
@@ -279,7 +282,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
     setIsImageFullscreen((prev) => (typeof nextState === 'boolean' ? nextState : !prev));
   };
 
-  const handleTokenClick = async (token: SentenceToken) => {
+  const handleTokenClick = async (token: SentenceToken, spokenText?: string) => {
     interactionCountRef.current += 1;
     setActiveToken(token);
     setActiveWordIndex(token.word_index);
@@ -293,17 +296,22 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       highlightTimerRef.current = null;
     }, PINYIN_DISPLAY_DURATION_MS);
 
-    const clickedIso = new Date().toISOString();
-    charEventsRef.current.push({
-      id: makeUUID('ce'),
-      sentence_view_id: viewIdRef.current,
-      token_id: token.id,
-      character: token.character,
-      pinyin_played: token.pinyin,
-      clicked_at: clickedIso
-    });
+    if (isSingleHanCharacter(token.character)) {
+      charEventsRef.current.push({
+        id: makeUUID('ce'),
+        sentence_view_id: viewIdRef.current,
+        token_id: token.id,
+        character: token.character,
+        pinyin_played: token.pinyin,
+        clicked_at: new Date().toISOString()
+      });
+    }
 
-    await audioPlayer.playUrlOrFallback(token.audio_url, token.character);
+    await audioPlayer.playUrlOrFallback(
+      spokenText ? '' : token.audio_url,
+      spokenText || token.character,
+      spokenText ? 'en-US' : 'zh-CN'
+    );
   };
 
   const handlePlayWholeSentence = async () => {

@@ -421,7 +421,44 @@ html, body {
 .word-group-active {
   background-color: var(--accent-word-bg);
 }
-
+.word-group-english {
+  align-items: center;
+  padding: 1px 2px;
+}
+.english-word-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: clamp(34px, 8vw, 46px);
+  margin: 0;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: clamp(1rem, 4.2vw, 1.4rem);
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.15s var(--ease-spring), background-color 0.15s ease, box-shadow 0.15s ease;
+}
+.english-word-button:active {
+  transform: scale(0.96);
+}
+.english-word-selected {
+  background-color: var(--accent-speak-bg);
+  box-shadow: 0 0 0 2px var(--accent-speak-ring);
+}
+.english-word-punctuation {
+  align-self: center;
+  color: var(--text-primary);
+  font-size: clamp(1rem, 4.2vw, 1.4rem);
+  line-height: 1.2;
+}
 .char-hitbox,
 .char-token {
   position: relative;

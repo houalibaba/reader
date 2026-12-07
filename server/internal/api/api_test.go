@@ -747,11 +747,13 @@ func TestVocabularyEndpointReturnsLastSeenAndPostHelpUnhelped(t *testing.T) {
 	_, _ = srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('ver_va', 'story_v_align', 1, '河', 'chk_va', 'published')`)
 	_, _ = srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sent_va', 'ver_va', 0, '河')`)
 	_, _ = srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index) VALUES ('tok_va', 'sent_va', 0, '河', 'hé', '小河', 0)`)
+	_, _ = srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index) VALUES ('tok_va_en', 'sent_va', 1, 'A', '', 'Apple', 1)`)
 	_, _ = srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status, pinyin_hint_enabled) VALUES ('sess_va', 'child_default_liuliu', 'ver_va', 'solo', 'completed', 0)`)
 
 	_, _ = srv.db.Exec(`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, dwell_time_ms, is_valid) VALUES ('sv_va_0', 'sess_va', 'sent_va', ?, 5000, 1)`, ts(72))
 	for i := 0; i < 3; i++ {
 		_, _ = srv.db.Exec(`INSERT INTO character_events (id, sentence_view_id, token_id, character, pinyin_played, clicked_at, is_valid) VALUES (?, 'sv_va_0', 'tok_va', '河', 'hé', ?, 1)`, "ce_va_"+string(rune('a'+i)), ts(72-0.01*float64(i+1)))
+		_, _ = srv.db.Exec(`INSERT INTO character_events (id, sentence_view_id, token_id, character, pinyin_played, clicked_at, is_valid) VALUES (?, 'sv_va_0', 'tok_va_en', 'A', '', ?, 1)`, "ce_va_en_"+string(rune('a'+i)), ts(72-0.01*float64(i+1)))
 	}
 	for i, h := range []float64{48, 24, 1} {
 		_, _ = srv.db.Exec(`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, dwell_time_ms, is_valid) VALUES (?, 'sess_va', 'sent_va', ?, 5000, 1)`, "sv_va_ok_"+string(rune('a'+i)), ts(h))
@@ -772,6 +774,21 @@ func TestVocabularyEndpointReturnsLastSeenAndPostHelpUnhelped(t *testing.T) {
 	got := resp.Vocabulary[0]
 	if got.LastSeenAt == "" || got.PostHelpUnhelped != 3 || got.EstimatedStatus != "likely_familiar" {
 		t.Fatalf("expected last_seen_at non-empty, post_help_unhelped=3, graduated likely_familiar; got %+v", got)
+	}
+
+	storiesReq := httptest.NewRequest(http.MethodGet, "/api/v1/stories?child_id=child_default_liuliu", nil)
+	storiesRec := httptest.NewRecorder()
+	handler.ServeHTTP(storiesRec, storiesReq)
+	var storiesResp struct {
+		Stories []struct {
+			ReviewCharCount int `json:"review_char_count"`
+		} `json:"stories"`
+	}
+	if err := json.Unmarshal(storiesRec.Body.Bytes(), &storiesResp); err != nil || len(storiesResp.Stories) != 1 {
+		t.Fatalf("unexpected stories response: %s", storiesRec.Body.String())
+	}
+	if storiesResp.Stories[0].ReviewCharCount != 1 {
+		t.Fatalf("expected English token to be excluded from review-character count, got %d", storiesResp.Stories[0].ReviewCharCount)
 	}
 }
 

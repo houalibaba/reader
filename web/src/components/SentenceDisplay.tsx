@@ -9,15 +9,22 @@ interface SentenceDisplayProps {
   reviewChars?: Set<string>;
   newChars?: Set<string>;
   showLegend?: boolean;
-  onTokenClick: (token: SentenceToken) => void;
+  onTokenClick: (token: SentenceToken, spokenText?: string) => void;
 }
 
 const PUNCTUATION = new Set(['，', '。', '！', '？', '、', '：', '；', '“', '”', '‘', '’', '（', '）', ',', '.', '!', '?']);
+const ENGLISH_JOINERS = new Set(["'", '’', '-']);
+const ENGLISH_WORD_PATTERN = /^[\p{Script=Latin}\p{M}]+(?:['’\-][\p{Script=Latin}\p{M}]+)*$/u;
+
+function isEnglishText(value: string): boolean {
+  return ENGLISH_WORD_PATTERN.test(value);
+}
 
 interface WordGroup {
   key: string;
   wordIndex: number | null;
   isPunctGroup: boolean;
+  isEnglish: boolean;
   tokens: SentenceToken[];
 }
 
@@ -31,14 +38,26 @@ export function SentenceDisplay({
   showLegend = true,
   onTokenClick
 }: SentenceDisplayProps) {
-  // 按词语分组（同一 word_index 的连续汉字归为一个不可拆分的词组容器，附着在词尾的标点与该词同行不落单）
+  // 汉字仍按 word_index 分组；英文按词分组，空格作为词边界，不渲染成可点字符。
   const wordGroups = useMemo<WordGroup[]>(() => {
     const groups: WordGroup[] = [];
+    let hasSpaceSinceLastToken = false;
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
+      if (/^\s+$/.test(tok.character)) {
+        hasSpaceSinceLastToken = true;
+        continue;
+      }
+      const separatedBySpace = hasSpaceSinceLastToken;
+      hasSpaceSinceLastToken = false;
+      const prev = groups[groups.length - 1];
+      if (ENGLISH_JOINERS.has(tok.character) && prev?.isEnglish && !separatedBySpace) {
+        prev.tokens.push(tok);
+        continue;
+      }
       const isPunct = PUNCTUATION.has(tok.character);
       if (isPunct) {
-        // 将标点符号并入前一个词组尾部，防止行首出现孤立标点
+        // 将标点并入前一个词组，防止行首出现孤立标点。
         if (groups.length > 0) {
           groups[groups.length - 1].tokens.push(tok);
         } else {
@@ -46,26 +65,43 @@ export function SentenceDisplay({
             key: `punct_${tok.id}_${i}`,
             wordIndex: null,
             isPunctGroup: true,
+            isEnglish: false,
             tokens: [tok]
           });
         }
         continue;
       }
 
-      const prev = groups[groups.length - 1];
-      if (
+      const isEnglish = isEnglishText(tok.character);
+      const previousToken = prev?.tokens[prev.tokens.length - 1];
+      const lastTokenIsPunctuation = Boolean(previousToken && PUNCTUATION.has(previousToken.character));
+      const firstEnglishToken = prev?.tokens.find((item) => isEnglishText(item.character));
+      const previousWord = firstEnglishToken?.word.trim().toLocaleLowerCase() || '';
+      const currentWord = tok.word.trim().toLocaleLowerCase();
+      const sameEnglishWord = Boolean(
+        isEnglish &&
+        prev?.isEnglish &&
+        previousWord &&
+        isEnglishText(previousWord) &&
+        previousWord === currentWord
+      );
+      const canJoin = Boolean(
         prev &&
         !prev.isPunctGroup &&
-        prev.wordIndex !== null &&
-        prev.wordIndex === tok.word_index &&
-        !PUNCTUATION.has(prev.tokens[prev.tokens.length - 1].character)
-      ) {
+        !lastTokenIsPunctuation &&
+        !separatedBySpace &&
+        ((isEnglish && prev.isEnglish && (prev.wordIndex === tok.word_index || sameEnglishWord)) ||
+          (!isEnglish && !prev.isEnglish && prev.wordIndex !== null && prev.wordIndex === tok.word_index))
+      );
+
+      if (canJoin && prev) {
         prev.tokens.push(tok);
       } else {
         groups.push({
           key: `word_${tok.word_index}_${tok.id}_${i}`,
           wordIndex: tok.word_index,
           isPunctGroup: false,
+          isEnglish,
           tokens: [tok]
         });
       }
@@ -87,6 +123,46 @@ export function SentenceDisplay({
             group.wordIndex !== null &&
             group.wordIndex === activeWordIndex;
 
+          if (group.isEnglish) {
+            const englishTokens = group.tokens.filter(
+              (tok) => isEnglishText(tok.character) || ENGLISH_JOINERS.has(tok.character)
+            );
+            const firstEnglishToken = englishTokens.find((tok) => isEnglishText(tok.character));
+            const spokenText = englishTokens.map((tok) => tok.character).join('');
+            const isWordSelected = Boolean(firstEnglishToken && activeTokenId === firstEnglishToken.id);
+            return (
+              <span
+                key={group.key}
+                class={`word-group word-group-english ${isGroupHighlighted ? 'word-group-active' : ''}`}
+              >
+                {firstEnglishToken && (
+                  <button
+                    type="button"
+                    class={`english-word-button ${isWordSelected ? 'english-word-selected' : ''}`}
+                    data-selected={isWordSelected ? 'true' : 'false'}
+                    onPointerDown={(e) => {
+                      if (e.pointerType === 'mouse' && e.button !== 0) return;
+                      onTokenClick(firstEnglishToken, spokenText);
+                    }}
+                    onClick={(e) => {
+                      if (e.detail === 0) onTokenClick(firstEnglishToken, spokenText);
+                    }}
+                    aria-label={`读单词 ${spokenText}`}
+                  >
+                    {spokenText}
+                  </button>
+                )}
+                {group.tokens
+                  .filter((tok) => PUNCTUATION.has(tok.character) && !ENGLISH_JOINERS.has(tok.character))
+                  .map((tok) => (
+                    <span key={tok.id} class="english-word-punctuation" aria-hidden="true">
+                      {tok.character}
+                    </span>
+                  ))}
+              </span>
+            );
+          }
+
           return (
             <span
               key={group.key}
@@ -96,9 +172,8 @@ export function SentenceDisplay({
                 const isPunct = PUNCTUATION.has(tok.character);
                 const isCharSelected = activeTokenId === tok.id;
                 const hasValidPinyin = Boolean(tok.pinyin && tok.pinyin !== tok.character);
-                // 严格执行：默认隐藏拼音，仅在点击该字或家长显式开启全局拼音时显示
+                // 默认隐藏拼音，仅在点击该字或家长显式开启全局拼音时显示。
                 const shouldShowPinyin = !isPunct && hasValidPinyin && (showPinyinHint || isCharSelected);
-
                 const isReviewChar = !isPunct && Boolean(reviewChars?.has(tok.character));
                 const isNewChar = !isPunct && !isReviewChar && Boolean(newChars?.has(tok.character));
                 const charRole = isReviewChar ? 'review' : isNewChar ? 'new' : 'normal';
@@ -117,10 +192,8 @@ export function SentenceDisplay({
                       onTokenClick(tok);
                     }}
                     onClick={(e) => {
-                      // 仅响应键盘无障碍触发，避免与 onPointerDown 重复触发
-                      if (e.detail === 0 && !isPunct) {
-                        onTokenClick(tok);
-                      }
+                      // 仅响应键盘无障碍触发，避免与 onPointerDown 重复触发。
+                      if (e.detail === 0 && !isPunct) onTokenClick(tok);
                     }}
                     class={[
                       'char-hitbox',

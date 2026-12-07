@@ -722,6 +722,9 @@ func (s *Server) queryChildVocabularyStats(ctx context.Context, childID string) 
 		); err != nil {
 			continue
 		}
+		if !isSingleHanChar(st.Character) {
+			continue
+		}
 		_, _, _, _, activeNeeds := computeForgettingMetrics(
 			st.ExposureCount, st.HelpedViewCount, st.HelpCount, st.PostHelpUnhelped,
 			st.LastHelpAt, st.LastSeenAt, now,
@@ -1784,13 +1787,22 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 				ORDER BY started_at DESC LIMIT 1
 			`, childID, st.LatestVersionID).Scan(&st.ActiveSessionID, &st.ResumeSentenceIdx)
 
-			_ = s.db.QueryRowContext(r.Context(), `
-				SELECT COUNT(DISTINCT st.character)
+			reviewRows, reviewErr := s.db.QueryContext(r.Context(), `
+				SELECT DISTINCT st.character
 				FROM story_sentences ss
 				JOIN sentence_tokens st ON st.sentence_id = ss.id
 				JOIN vocabulary_view vv ON vv.character = st.character AND vv.pinyin = st.pinyin
 				WHERE ss.version_id = ? AND vv.child_id = ? AND vv.estimated_status = 'needs_support'
-			`, st.LatestVersionID, childID).Scan(&st.ReviewCharCount)
+			`, st.LatestVersionID, childID)
+			if reviewErr == nil {
+				for reviewRows.Next() {
+					var character string
+					if err := reviewRows.Scan(&character); err == nil && isSingleHanChar(character) {
+						st.ReviewCharCount++
+					}
+				}
+				_ = reviewRows.Close()
+			}
 
 			if st.ActiveSessionID != "" {
 				st.RecommendedReason = fmt.Sprintf("继续上次阅读（第 %d 句）", st.ResumeSentenceIdx+1)
