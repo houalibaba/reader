@@ -7,6 +7,8 @@ export interface YouTubeSegment {
 export interface YouTubePlayerLike {
   pauseVideo(): void;
   getCurrentTime(): number;
+  getPlayerState(): number;
+  seekTo(seconds: number, allowSeekAhead?: boolean): void;
 }
 
 export interface IntervalScheduler {
@@ -30,7 +32,7 @@ function parseSeconds(value: string | null): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
-/** 用 YouTube IFrame API 的对象语法加载指定起止秒数；后续不能再调用 seekTo。 */
+/** 用 YouTube IFrame API 的对象语法加载指定起止秒数。 */
 export function loadYouTubeSegment(player: YouTubeSegmentLoader, segment: YouTubeSegment): void {
   if (segment.startSeconds === 0 && segment.endSeconds === null) return;
 
@@ -75,8 +77,9 @@ export function getYouTubeSegment(url: string): YouTubeSegment | null {
 }
 
 /**
- * 监控带 start/end 的 YouTube iframe；片段由 loadYouTubeSegment 加载，轮询作为兜底。
- * 这里刻意不调用 seekTo：YouTube 文档说明 seekTo 会使已设置的 endSeconds 失效。
+ * Best-effort guard for the configured clip range. The IFrame API has no seek lock,
+ * and any seekTo call cancels its native endSeconds setting, so this monitor stays
+ * active for the player's lifetime and clamps out-of-range seeks itself.
  */
 export function monitorYouTubeSegmentPlayback(
   player: YouTubePlayerLike,
@@ -87,27 +90,71 @@ export function monitorYouTubeSegmentPlayback(
     clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>)
   }
 ): () => void {
-  if (segment.endSeconds === null) return () => undefined;
+  if (segment.startSeconds === 0 && segment.endSeconds === null) return () => undefined;
 
-  let finished = false;
-  const endSeconds = segment.endSeconds;
+  type Boundary = 'start' | 'end';
+  let disposed = false;
+  let rangeActive = segment.startSeconds === 0;
+  let endedNotified = false;
+  let pendingClamp: { boundary: Boundary; pollsUntilRetry: number } | null = null;
+
+  const clampTo = (boundary: Boundary, targetSeconds: number) => {
+    if (pendingClamp?.boundary === boundary) {
+      pendingClamp.pollsUntilRetry -= 1;
+      if (pendingClamp.pollsUntilRetry > 0) return;
+    }
+
+    player.seekTo(targetSeconds, true);
+    pendingClamp = { boundary, pollsUntilRetry: 5 };
+  };
+
   const interval = scheduler.setInterval(() => {
-    if (finished) return;
+    if (disposed) return;
 
     const currentTime = player.getCurrentTime();
     // getCurrentTime may be temporarily non-finite while the iframe is initializing.
-    if (!Number.isFinite(currentTime) || currentTime < endSeconds) return;
+    if (!Number.isFinite(currentTime)) return;
 
-    finished = true;
-    scheduler.clearInterval(interval);
-    player.pauseVideo();
-    onEnded();
+    if (!rangeActive) {
+      // Wait until the requested start has loaded or playback actually begins; do not
+      // race the asynchronous loadVideoById call with an eager seek from time zero.
+      if (currentTime >= segment.startSeconds || player.getPlayerState() === 1) {
+        rangeActive = true;
+      } else {
+        return;
+      }
+    }
+
+    if (currentTime < segment.startSeconds) {
+      clampTo('start', segment.startSeconds);
+      endedNotified = false;
+      return;
+    }
+
+    if (segment.endSeconds !== null && currentTime >= segment.endSeconds) {
+      const playerState = player.getPlayerState();
+      if (currentTime > segment.endSeconds || playerState === 1 || playerState === 3) {
+        player.pauseVideo();
+      }
+      if (!endedNotified) {
+        endedNotified = true;
+        onEnded();
+      }
+      if (currentTime > segment.endSeconds) {
+        clampTo('end', segment.endSeconds);
+      } else if (pendingClamp?.boundary === 'end') {
+        pendingClamp = null;
+      }
+      return;
+    }
+
+    pendingClamp = null;
+    endedNotified = false;
   }, 100);
 
   return () => {
-    if (!finished) {
-      finished = true;
-      scheduler.clearInterval(interval);
-    }
+    if (disposed) return;
+    disposed = true;
+    scheduler.clearInterval(interval);
   };
 }

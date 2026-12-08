@@ -72,9 +72,10 @@ test('defaults the start to zero and rejects invalid URLs or non-increasing end 
   assert.equal(youtubeSegment.getYouTubeSegment('https://example.com/embed/osUZ6MMekGM?start=236&end=947'), null);
 });
 
-test('keeps YouTube endSeconds active by monitoring without seekTo or playVideo calls', () => {
+test('keeps the boundary guard active after natural end and clamps manual seeks beyond it', () => {
   const calls = [];
   let currentTime = 946.9;
+  let playerState = 1;
   let intervalCallback;
   let intervalDelay;
   let endedCount = 0;
@@ -91,9 +92,18 @@ test('keeps YouTube endSeconds active by monitoring without seekTo or playVideo 
   const player = {
     pauseVideo() {
       calls.push(['pauseVideo']);
+      playerState = 2;
     },
     getCurrentTime() {
       return currentTime;
+    },
+    getPlayerState() {
+      return playerState;
+    },
+    seekTo(seconds, allowSeekAhead) {
+      calls.push(['seekTo', seconds, allowSeekAhead]);
+      currentTime = seconds;
+      playerState = 2;
     }
   };
 
@@ -111,22 +121,43 @@ test('keeps YouTube endSeconds active by monitoring without seekTo or playVideo 
 
   currentTime = 947;
   intervalCallback();
+  assert.deepEqual(calls, [['pauseVideo']]);
+  assert.equal(endedCount, 1);
+  assert.equal(calls.filter(([name]) => name === 'clearInterval').length, 0);
+
+  // A user can still drag the native timeline. The guard pauses and seeks back
+  // into the requested range, without destroying its interval at the first end.
+  currentTime = 1200;
+  playerState = 1;
+  intervalCallback();
   assert.deepEqual(calls, [
-    ['clearInterval', 'segment-watch'],
-    ['pauseVideo']
+    ['pauseVideo'],
+    ['pauseVideo'],
+    ['seekTo', 947, true]
   ]);
+  assert.equal(calls.filter(([name]) => name === 'clearInterval').length, 0);
   assert.equal(endedCount, 1);
 
+  currentTime = 947;
+  playerState = 2;
   intervalCallback();
+  playerState = 1;
+  intervalCallback();
+  assert.deepEqual(calls.at(-1), ['pauseVideo']);
+  assert.equal(calls.filter(([name]) => name === 'clearInterval').length, 0);
+
   cleanup();
-  assert.equal(endedCount, 1);
   assert.equal(calls.filter(([name]) => name === 'clearInterval').length, 1);
+  const callCountAfterCleanup = calls.length;
+  intervalCallback();
+  assert.equal(calls.length, callCountAfterCleanup);
 });
 
 test('ignores NaN and infinite time samples rather than falsely ending the clip', () => {
   const calls = [];
   let currentTime = Number.NaN;
   let intervalCallback;
+  let playerState = 1;
   const scheduler = {
     setInterval(callback) {
       intervalCallback = callback;
@@ -139,9 +170,16 @@ test('ignores NaN and infinite time samples rather than falsely ending the clip'
   const player = {
     pauseVideo() {
       calls.push(['pauseVideo']);
+      playerState = 2;
     },
     getCurrentTime() {
       return currentTime;
+    },
+    getPlayerState() {
+      return playerState;
+    },
+    seekTo() {
+      calls.push(['seekTo']);
     }
   };
   const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
@@ -158,7 +196,87 @@ test('ignores NaN and infinite time samples rather than falsely ending the clip'
 
   currentTime = 947;
   intervalCallback();
-  assert.deepEqual(calls, [['clearInterval', 'segment-watch'], ['pauseVideo']]);
+  assert.deepEqual(calls, [['pauseVideo']]);
+  cleanup();
+  assert.deepEqual(calls, [['pauseVideo'], ['clearInterval', 'segment-watch']]);
+});
+
+test('does not seek from time zero while the requested segment is still buffering', () => {
+  const calls = [];
+  let currentTime = 0;
+  let playerState = 3;
+  let intervalCallback;
+  const scheduler = {
+    setInterval(callback) {
+      intervalCallback = callback;
+      return 'segment-watch';
+    },
+    clearInterval() {}
+  };
+  const player = {
+    pauseVideo() {},
+    getCurrentTime() {
+      return currentTime;
+    },
+    getPlayerState() {
+      return playerState;
+    },
+    seekTo(seconds) {
+      calls.push(seconds);
+    }
+  };
+  const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
+    player,
+    { videoId: 'osUZ6MMekGM', startSeconds: 236, endSeconds: 947 },
+    undefined,
+    scheduler
+  );
+
+  intervalCallback();
+  assert.deepEqual(calls, []);
+  currentTime = 236;
+  playerState = 1;
+  intervalCallback();
+  assert.deepEqual(calls, []);
+  cleanup();
+});
+
+test('clamps a manual seek before the configured start after playback begins', () => {
+  const calls = [];
+  let currentTime = 235;
+  let intervalCallback;
+  const scheduler = {
+    setInterval(callback) {
+      intervalCallback = callback;
+      return 'segment-watch';
+    },
+    clearInterval() {}
+  };
+  const player = {
+    pauseVideo() {},
+    getCurrentTime() {
+      return currentTime;
+    },
+    getPlayerState() {
+      return 1;
+    },
+    seekTo(seconds, allowSeekAhead) {
+      calls.push(['seekTo', seconds, allowSeekAhead]);
+      currentTime = seconds;
+    }
+  };
+
+  const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
+    player,
+    { videoId: 'osUZ6MMekGM', startSeconds: 236, endSeconds: 947 },
+    undefined,
+    scheduler
+  );
+
+  intervalCallback();
+  assert.deepEqual(calls, [['seekTo', 236, true]]);
+  intervalCallback();
+  assert.deepEqual(calls, [['seekTo', 236, true]]);
   cleanup();
 });
 
@@ -170,7 +288,9 @@ test('cleanup stops the boundary watcher before the segment reaches its end', ()
   };
   const player = {
     pauseVideo() {},
-    getCurrentTime: () => 300
+    getCurrentTime: () => 300,
+    getPlayerState: () => 1,
+    seekTo() {}
   };
 
   const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
