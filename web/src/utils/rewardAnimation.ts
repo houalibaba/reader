@@ -127,6 +127,26 @@ export function getYouTubeEmbedUrl(url: string, origin?: string): string | null 
   return embed.toString();
 }
 
+export type StoryRewardPlayback =
+  | { kind: 'image'; src: string }
+  | { kind: 'youtube'; src: string }
+  | { kind: 'video'; src: string };
+
+/** Resolve the renderer for a story reward while preserving YouTube clip parameters. */
+export function resolveStoryRewardPlayback(
+  animation: Pick<StoryRewardAnimation, 'url' | 'media_type'>,
+  origin?: string
+): StoryRewardPlayback {
+  if (animation.media_type === 'image') {
+    return { kind: 'image', src: animation.url };
+  }
+  const youtubeSrc = getYouTubeEmbedUrl(animation.url, origin);
+  if (youtubeSrc) {
+    return { kind: 'youtube', src: youtubeSrc };
+  }
+  return { kind: 'video', src: animation.url };
+}
+
 /**
  * 从 StorySummary 或 StoryVersionDetail 中统一提取 1 对 1 绑定的专属动画 URL
  * 兼容后端字段：animation_url | reward_animation_url | reward_animation.url

@@ -1,4 +1,5 @@
 export interface YouTubeSegment {
+  videoId: string;
   startSeconds: number;
   endSeconds: number | null;
 }
@@ -13,10 +14,34 @@ export interface IntervalScheduler {
   clearInterval(handle: unknown): void;
 }
 
+export interface YouTubeLoadVideoOptions {
+  videoId: string;
+  startSeconds: number;
+  endSeconds?: number;
+}
+
+export interface YouTubeSegmentLoader {
+  loadVideoById(options: YouTubeLoadVideoOptions): void;
+}
+
 function parseSeconds(value: string | null): number | null {
   if (value === null || !/^\d+$/.test(value)) return null;
   const seconds = Number(value);
   return Number.isSafeInteger(seconds) ? seconds : null;
+}
+
+/** 用 YouTube IFrame API 的对象语法加载指定起止秒数；后续不能再调用 seekTo。 */
+export function loadYouTubeSegment(player: YouTubeSegmentLoader, segment: YouTubeSegment): void {
+  if (segment.startSeconds === 0 && segment.endSeconds === null) return;
+
+  const options: YouTubeLoadVideoOptions = {
+    videoId: segment.videoId,
+    startSeconds: segment.startSeconds
+  };
+  if (segment.endSeconds !== null) {
+    options.endSeconds = segment.endSeconds;
+  }
+  player.loadVideoById(options);
 }
 
 /** 从 YouTube 嵌入 URL 读取片段起止秒数；没有 end 时返回不设结束点的片段。 */
@@ -43,13 +68,14 @@ export function getYouTubeSegment(url: string): YouTubeSegment | null {
   const endSeconds = requestedEnd !== null && requestedEnd > (startSeconds ?? 0) ? requestedEnd : null;
 
   return {
+    videoId: parsed.pathname.slice('/embed/'.length),
     startSeconds: startSeconds ?? 0,
     endSeconds
   };
 }
 
 /**
- * 监控带 start/end 的 YouTube iframe；初始定位由 URL 参数负责。
+ * 监控带 start/end 的 YouTube iframe；片段由 loadYouTubeSegment 加载，轮询作为兜底。
  * 这里刻意不调用 seekTo：YouTube 文档说明 seekTo 会使已设置的 endSeconds 失效。
  */
 export function monitorYouTubeSegmentPlayback(

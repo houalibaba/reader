@@ -1,7 +1,13 @@
 import { useEffect, useRef } from 'preact/hooks';
-import { getYouTubeSegment, monitorYouTubeSegmentPlayback, YouTubePlayerLike } from '../utils/youtubeSegment';
+import {
+  getYouTubeSegment,
+  loadYouTubeSegment,
+  monitorYouTubeSegmentPlayback,
+  YouTubePlayerLike,
+  YouTubeSegmentLoader
+} from '../utils/youtubeSegment';
 
-interface YouTubeApiPlayer extends YouTubePlayerLike {
+interface YouTubeApiPlayer extends YouTubePlayerLike, YouTubeSegmentLoader {
   destroy(): void;
 }
 
@@ -81,6 +87,7 @@ export function YouTubeSegmentPlayer({ src, title, className }: YouTubeSegmentPl
           events: {
             onReady: (event) => {
               if (disposed) return;
+              loadYouTubeSegment(event.target, segment);
               stopPlayback = monitorYouTubeSegmentPlayback(event.target, segment);
             }
           }

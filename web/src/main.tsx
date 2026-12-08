@@ -9,9 +9,11 @@ import {
 } from './api/client';
 import { GuardianPage } from './pages/GuardianPage';
 import { ReaderPage } from './pages/ReaderPage';
+import { YouTubeSegmentPlayer } from './components/YouTubeSegmentPlayer';
 import { eventQueue } from './queue/offlineQueue';
 import {
   buildStoryRewardAnimation,
+  resolveStoryRewardPlayback,
   getUnlockedStoryIdSet,
   sortStoriesNewestFirst,
   StoryRewardAnimation
@@ -143,6 +145,9 @@ export function App() {
 
   // 1 对 1 专属动画播放弹窗（仅在故事卡片上对该篇已解锁动画展示入口）
   const [playingStoryAnim, setPlayingStoryAnim] = useState<StoryRewardAnimation | null>(null);
+  const playingStoryAnimPlayback = playingStoryAnim
+    ? resolveStoryRewardPlayback(playingStoryAnim, window.location.origin)
+    : null;
   const animDialogRef = useRef<HTMLDialogElement | null>(null);
   const [showProfileEditor, setShowProfileEditor] = useState<boolean>(false);
   const [profileName, setProfileName] = useState<string>('');
@@ -543,16 +548,22 @@ export function App() {
               </button>
             </div>
 
-            {playingStoryAnim.media_type === 'image' ? (
+            {playingStoryAnimPlayback?.kind === 'image' ? (
               <img
-                src={playingStoryAnim.url}
+                src={playingStoryAnimPlayback.src}
                 alt={playingStoryAnim.title}
                 class="reward-player-media"
                 onError={() => setPlayingStoryAnim(null)}
               />
+            ) : playingStoryAnimPlayback?.kind === 'youtube' ? (
+              <YouTubeSegmentPlayer
+                title={playingStoryAnim.title}
+                src={playingStoryAnimPlayback.src}
+                className="reward-player-media reward-player-embed"
+              />
             ) : (
               <video
-                src={playingStoryAnim.url}
+                src={playingStoryAnimPlayback?.src || playingStoryAnim.url}
                 poster={playingStoryAnim.poster}
                 class="reward-player-media"
                 controls

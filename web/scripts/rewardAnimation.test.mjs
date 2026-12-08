@@ -4,6 +4,7 @@ import test from 'node:test';
 import ts from 'typescript';
 
 const source = await readFile(new URL('../src/utils/rewardAnimation.ts', import.meta.url), 'utf8');
+const mainSource = await readFile(new URL('../src/main.tsx', import.meta.url), 'utf8');
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 }
 });
@@ -32,6 +33,35 @@ test('preserves the Boom Town Gist segment from story animation URL through ifra
     rewardAnimation.getYouTubeEmbedUrl(animation.url),
     'https://www.youtube-nocookie.com/embed/osUZ6MMekGM?start=236&end=947&enablejsapi=1&autoplay=1&playsinline=1'
   );
+});
+
+test('routes Boom Town reward playback through the segment-capable YouTube player', () => {
+  const playback = rewardAnimation.resolveStoryRewardPlayback(
+    { url: 'https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947', media_type: 'video' },
+    'https://reader.example'
+  );
+
+  assert.deepEqual(playback, {
+    kind: 'youtube',
+    src: 'https://www.youtube-nocookie.com/embed/osUZ6MMekGM?start=236&end=947&enablejsapi=1&autoplay=1&playsinline=1&origin=https%3A%2F%2Freader.example'
+  });
+});
+
+test('keeps non-YouTube videos and image animations on their existing media paths', () => {
+  assert.deepEqual(
+    rewardAnimation.resolveStoryRewardPlayback({ url: 'https://cdn.example/story.mp4', media_type: 'video' }),
+    { kind: 'video', src: 'https://cdn.example/story.mp4' }
+  );
+  assert.deepEqual(
+    rewardAnimation.resolveStoryRewardPlayback({ url: 'https://cdn.example/story.gif', media_type: 'image' }),
+    { kind: 'image', src: 'https://cdn.example/story.gif' }
+  );
+});
+
+test('bookshelf animation playback routes YouTube stories through the segment player', () => {
+  assert.match(mainSource, /setPlayingStoryAnim\(storyAnim\)/);
+  assert.match(mainSource, /resolveStoryRewardPlayback\(playingStoryAnim,\s*window\.location\.origin\)/);
+  assert.match(mainSource, /<YouTubeSegmentPlayer[\s\S]*?src=\{playingStoryAnimPlayback\.src\}/);
 });
 
 test('adds the current site origin so the IFrame API can control the player safely', () => {
