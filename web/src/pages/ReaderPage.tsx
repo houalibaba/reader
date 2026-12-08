@@ -702,11 +702,6 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       <dialog
         ref={rewardDialogRef}
         class="reward-player-dialog"
-        onClick={(e) => {
-          if (e.target === rewardDialogRef.current) {
-            setPlayingRewardAnim(null);
-          }
-        }}
         onCancel={() => setPlayingRewardAnim(null)}
       >
         {playingRewardAnim && (

@@ -4,8 +4,6 @@ export interface YouTubeSegment {
 }
 
 export interface YouTubePlayerLike {
-  seekTo(seconds: number, allowSeekAhead: boolean): void;
-  playVideo(): void;
   pauseVideo(): void;
   getCurrentTime(): number;
 }
@@ -51,10 +49,10 @@ export function getYouTubeSegment(url: string): YouTubeSegment | null {
 }
 
 /**
- * 用 YouTube IFrame Player API 明确定位起点，并轮询到设定终点后暂停、钉在终点。
- * 轮询而非只依赖 embed 的 end 参数，避免长视频继续播放超过配置片段。
+ * 监控带 start/end 的 YouTube iframe；初始定位由 URL 参数负责。
+ * 这里刻意不调用 seekTo：YouTube 文档说明 seekTo 会使已设置的 endSeconds 失效。
  */
-export function startYouTubeSegmentPlayback(
+export function monitorYouTubeSegmentPlayback(
   player: YouTubePlayerLike,
   segment: YouTubeSegment,
   onEnded: () => void = () => undefined,
@@ -63,18 +61,20 @@ export function startYouTubeSegmentPlayback(
     clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>)
   }
 ): () => void {
-  player.seekTo(segment.startSeconds, true);
-  player.playVideo();
-
   if (segment.endSeconds === null) return () => undefined;
 
   let finished = false;
+  const endSeconds = segment.endSeconds;
   const interval = scheduler.setInterval(() => {
-    if (finished || player.getCurrentTime() < segment.endSeconds!) return;
+    if (finished) return;
+
+    const currentTime = player.getCurrentTime();
+    // getCurrentTime may be temporarily non-finite while the iframe is initializing.
+    if (!Number.isFinite(currentTime) || currentTime < endSeconds) return;
+
     finished = true;
     scheduler.clearInterval(interval);
     player.pauseVideo();
-    player.seekTo(segment.endSeconds!, true);
     onEnded();
   }, 100);
 

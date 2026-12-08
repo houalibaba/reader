@@ -30,9 +30,9 @@ test('defaults the start to zero and rejects invalid URLs or non-increasing end 
   assert.equal(youtubeSegment.getYouTubeSegment('https://example.com/embed/osUZ6MMekGM?start=236&end=947'), null);
 });
 
-test('seeks to the configured start, then pauses and pins playback at the end', () => {
+test('keeps YouTube endSeconds active by monitoring without seekTo or playVideo calls', () => {
   const calls = [];
-  let currentTime = 0;
+  let currentTime = 946.9;
   let intervalCallback;
   let intervalDelay;
   let endedCount = 0;
@@ -47,13 +47,6 @@ test('seeks to the configured start, then pauses and pins playback at the end', 
     }
   };
   const player = {
-    seekTo(seconds, allowSeekAhead) {
-      calls.push(['seekTo', seconds, allowSeekAhead]);
-      currentTime = seconds;
-    },
-    playVideo() {
-      calls.push(['playVideo']);
-    },
     pauseVideo() {
       calls.push(['pauseVideo']);
     },
@@ -62,26 +55,23 @@ test('seeks to the configured start, then pauses and pins playback at the end', 
     }
   };
 
-  const cleanup = youtubeSegment.startYouTubeSegmentPlayback(
+  const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
     player,
     { startSeconds: 236, endSeconds: 947 },
     () => { endedCount += 1; },
     scheduler
   );
 
-  assert.deepEqual(calls, [['seekTo', 236, true], ['playVideo']]);
+  assert.deepEqual(calls, []);
   assert.equal(intervalDelay, 100);
-
-  currentTime = 946.9;
   intervalCallback();
-  assert.deepEqual(calls, [['seekTo', 236, true], ['playVideo']]);
+  assert.deepEqual(calls, []);
 
   currentTime = 947;
   intervalCallback();
-  assert.deepEqual(calls.slice(2), [
+  assert.deepEqual(calls, [
     ['clearInterval', 'segment-watch'],
-    ['pauseVideo'],
-    ['seekTo', 947, true]
+    ['pauseVideo']
   ]);
   assert.equal(endedCount, 1);
 
@@ -91,6 +81,45 @@ test('seeks to the configured start, then pauses and pins playback at the end', 
   assert.equal(calls.filter(([name]) => name === 'clearInterval').length, 1);
 });
 
+test('ignores NaN and infinite time samples rather than falsely ending the clip', () => {
+  const calls = [];
+  let currentTime = Number.NaN;
+  let intervalCallback;
+  const scheduler = {
+    setInterval(callback) {
+      intervalCallback = callback;
+      return 'segment-watch';
+    },
+    clearInterval(handle) {
+      calls.push(['clearInterval', handle]);
+    }
+  };
+  const player = {
+    pauseVideo() {
+      calls.push(['pauseVideo']);
+    },
+    getCurrentTime() {
+      return currentTime;
+    }
+  };
+  const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
+    player,
+    { startSeconds: 236, endSeconds: 947 },
+    undefined,
+    scheduler
+  );
+
+  intervalCallback();
+  currentTime = Number.POSITIVE_INFINITY;
+  intervalCallback();
+  assert.deepEqual(calls, []);
+
+  currentTime = 947;
+  intervalCallback();
+  assert.deepEqual(calls, [['clearInterval', 'segment-watch'], ['pauseVideo']]);
+  cleanup();
+});
+
 test('cleanup stops the boundary watcher before the segment reaches its end', () => {
   const calls = [];
   const scheduler = {
@@ -98,13 +127,11 @@ test('cleanup stops the boundary watcher before the segment reaches its end', ()
     clearInterval: (handle) => calls.push(handle)
   };
   const player = {
-    seekTo() {},
-    playVideo() {},
     pauseVideo() {},
     getCurrentTime: () => 300
   };
 
-  const cleanup = youtubeSegment.startYouTubeSegmentPlayback(
+  const cleanup = youtubeSegment.monitorYouTubeSegmentPlayback(
     player,
     { startSeconds: 236, endSeconds: 947 },
     undefined,
