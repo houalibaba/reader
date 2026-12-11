@@ -38,6 +38,7 @@ type gistSyncStatus struct {
 	Version    int64  `json:"version,omitempty"`
 	SyncedAt   string `json:"synced_at,omitempty"`
 	Success    bool   `json:"success"`
+	Unchanged  bool   `json:"unchanged,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Attempts   int    `json:"attempts,omitempty"`
 	Trigger    string `json:"trigger,omitempty"`
@@ -56,11 +57,39 @@ type Server struct {
 	gistAPIBaseURL          string
 	gistRawBaseURL          string
 	allowLoopbackImageFetch bool
+	promptAlgorithmVersion  string
+	promptTemplateVersion   string
 
-	gistSyncMu          sync.Mutex
-	lastGistSyncVersion int64
-	lastGistSyncStatus  gistSyncStatus
-	gistSyncBackoff     time.Duration
+	gistSyncMu             sync.Mutex
+	lastGistSyncVersion    int64
+	lastGistSyncStatus     gistSyncStatus
+	gistSyncBackoff        time.Duration
+	buildPromptPlanForSync func(context.Context, string, *childStoryPlanInputs) (*childStoryPlanResult, error)
+}
+
+const (
+	// Bump these when the planning algorithm or static story prompt template changes.
+	childStoryPromptAlgorithmVersion = "adaptive-plan-v1"
+	childStoryPromptTemplateVersion  = "zh-reading-prompt-v1"
+	gistPromptSyncStateKey           = "aa8591c33578eb903d881cd133ec8fc3:next_prompt.md"
+
+	storyPromptTotalBudget         = 10
+	storyPromptMaxReview           = 7
+	storyPromptMaxObserve          = 4
+	storyPromptMaxNew              = 6
+	storyPromptReviewRepetitions   = 3
+	storyPromptObserveRepetitions  = 2
+	storyPromptFamiliarRepetitions = 1
+	storyPromptReviewThreshold     = 0.78
+)
+
+type gistPromptSyncState struct {
+	InputHash      string
+	InputStateJSON string
+	BodyHash       string
+	PromptBody     string
+	Version        int64
+	SyncedAt       string
 }
 
 type httpStatusError struct {
@@ -73,14 +102,16 @@ func (e *httpStatusError) Unwrap() error { return e.err }
 
 func NewServer(cfg *config.Config, dbConn *sql.DB, webFS fs.FS) *Server {
 	srv := &Server{
-		cfg:      cfg,
-		db:       dbConn,
-		events:   events.NewService(dbConn),
-		importer: content.NewImporter(dbConn, cfg.MediaDir(), cfg.TmpDir()),
-		jobs:     jobs.NewRunner(dbConn, cfg),
-		media:    media.NewHandler(cfg.MediaDir()),
-		webFS:    webFS,
-		updater:  updater.New(cfg),
+		cfg:                    cfg,
+		db:                     dbConn,
+		events:                 events.NewService(dbConn),
+		importer:               content.NewImporter(dbConn, cfg.MediaDir(), cfg.TmpDir()),
+		jobs:                   jobs.NewRunner(dbConn, cfg),
+		media:                  media.NewHandler(cfg.MediaDir()),
+		webFS:                  webFS,
+		updater:                updater.New(cfg),
+		promptAlgorithmVersion: childStoryPromptAlgorithmVersion,
+		promptTemplateVersion:  childStoryPromptTemplateVersion,
 	}
 	go srv.precacheAllPublishedStories()
 	srv.StartDailyStorySyncWorker()
@@ -467,6 +498,47 @@ type childStoryPlanResult struct {
 	StoryGenerationPrompt string                `json:"story_generation_prompt"`
 }
 
+type childStoryPlanInputs struct {
+	Vocabulary       []childVocabStat
+	UnreadStoryChars map[string]bool
+	Now              time.Time
+}
+
+type promptGenerationSettings struct {
+	ReadingDurationMinutes int    `json:"reading_duration_minutes"`
+	TargetCharsMin         int    `json:"target_chars_min"`
+	TargetCharsMax         int    `json:"target_chars_max"`
+	TargetSentencesMin     int    `json:"target_sentences_min"`
+	TargetSentencesMax     int    `json:"target_sentences_max"`
+	CharsPerSentenceMin    int    `json:"chars_per_sentence_min"`
+	CharsPerSentenceMax    int    `json:"chars_per_sentence_max"`
+	MasteredRatioMin       int    `json:"mastered_ratio_min"`
+	MasteredRatioMax       int    `json:"mastered_ratio_max"`
+	UnfamiliarRatioMin     int    `json:"unfamiliar_ratio_min"`
+	UnfamiliarRatioMax     int    `json:"unfamiliar_ratio_max"`
+	TotalTargetBudget      int    `json:"total_target_budget"`
+	MaxReviewTargets       int    `json:"max_review_targets"`
+	MaxObserveTargets      int    `json:"max_observe_targets"`
+	MaxNewCandidates       int    `json:"max_new_candidates"`
+	ReviewRepetitions      int    `json:"review_repetitions"`
+	ObserveRepetitions     int    `json:"observe_repetitions"`
+	FamiliarRepetitions    int    `json:"familiar_repetitions"`
+	ReviewThresholdPct     int    `json:"review_threshold_pct"`
+	ScaffoldWords          string `json:"scaffold_words"`
+	StarterPoolHash        string `json:"starter_pool_hash"`
+}
+
+type promptVocabularyFingerprint struct {
+	Character         string   `json:"character"`
+	Pinyin            string   `json:"pinyin"`
+	Category          string   `json:"category"`
+	TargetRepetitions int      `json:"target_repetitions"`
+	RetentionPct      int      `json:"retention_pct"`
+	ForgettingStage   string   `json:"forgetting_stage"`
+	RecommendedWords  []string `json:"recommended_words"`
+	Priority          int      `json:"priority"`
+}
+
 const foundationalScaffoldWords = "的、一、是、在、有、和、小熊、六六、我、你、他、她、它、们、这、那、来、到、去、走、看、见、说、听、想、要、会、能、可、以、好、大、小、多、少、上、下、里、外、前、后、左、右、中、天、地、人、手、心、开、关、高、兴、快、乐、平、安、朋、友"
 
 func parseSQLiteTime(s string) (time.Time, bool) {
@@ -702,6 +774,10 @@ type childVocabStat struct {
 }
 
 func (s *Server) queryChildVocabularyStats(ctx context.Context, childID string) ([]childVocabStat, error) {
+	return s.queryChildVocabularyStatsAt(ctx, childID, time.Now().UTC())
+}
+
+func (s *Server) queryChildVocabularyStatsAt(ctx context.Context, childID string, now time.Time) ([]childVocabStat, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		WITH token_views AS (
 			SELECT
@@ -751,14 +827,13 @@ func (s *Server) queryChildVocabularyStats(ctx context.Context, childID string) 
 				  AND (ca.last_help_at IS NULL OR julianday(tv.entered_at) > julianday(ca.last_help_at))
 			) AS post_help_unhelped
 		FROM char_agg ca
-		ORDER BY ca.help_count DESC, ca.exposure_count DESC
-	`, childID)
+			ORDER BY ca.help_count DESC, ca.exposure_count DESC, ca.character, ca.pinyin
+		`, childID)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	now := time.Now().UTC()
 	stats := []childVocabStat{}
 	for rows.Next() {
 		var st childVocabStat
@@ -844,17 +919,206 @@ func allocateTargetBudget(
 	return reviewTargets, observeTargets, newQuota
 }
 
-func (s *Server) buildChildStoryPlan(ctx context.Context, childID string) (*childStoryPlanResult, error) {
-	stats, err := s.queryChildVocabularyStats(ctx, childID)
+func (s *Server) loadChildStoryPlanInputs(ctx context.Context, childID string) (*childStoryPlanInputs, error) {
+	now := time.Now().UTC()
+	stats, err := s.queryChildVocabularyStatsAt(ctx, childID, now)
 	if err != nil {
 		return nil, err
 	}
+
+	unreadStoryChars := map[string]bool{}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT st.character
+		FROM stories s
+		JOIN story_versions sv ON sv.story_id = s.id AND sv.status = 'published'
+		JOIN story_sentences ss ON ss.version_id = sv.id
+		JOIN sentence_tokens st ON st.sentence_id = ss.id
+		WHERE s.status = 'published'
+		  AND NOT EXISTS (
+			SELECT 1 FROM reading_sessions rs
+			WHERE rs.child_id = ?
+			  AND rs.story_version_id = sv.id
+			  AND rs.status = 'completed'
+		  )
+	`, childID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var ch string
+		if err := rows.Scan(&ch); err != nil {
+			return nil, err
+		}
+		if isSingleHanChar(ch) {
+			unreadStoryChars[ch] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &childStoryPlanInputs{Vocabulary: stats, UnreadStoryChars: unreadStoryChars, Now: now}, nil
+}
+
+func promptVocabularyFingerprints(stats []childVocabStat, now time.Time) []promptVocabularyFingerprint {
+	type rankedTarget struct {
+		fingerprint promptVocabularyFingerprint
+		urgency     float64
+	}
+	var review, observe []rankedTarget
+	var familiar []promptVocabularyFingerprint
+	for _, st := range stats {
+		if !isSingleHanChar(st.Character) {
+			continue
+		}
+		retention, retPct, urgency, stage, activeNeedsSupport := computeForgettingMetrics(
+			st.ExposureCount, st.HelpedViewCount, st.HelpCount, st.PostHelpUnhelped,
+			st.LastHelpAt, st.LastSeenAt, now,
+		)
+		fp := promptVocabularyFingerprint{
+			Character:        st.Character,
+			Pinyin:           st.Pinyin,
+			RetentionPct:     retPct,
+			ForgettingStage:  stage,
+			RecommendedWords: content.MatchWordsForCharPinyin(st.Character, st.Pinyin),
+		}
+		if activeNeedsSupport || (st.ExposureCount >= 3 && retention < storyPromptReviewThreshold) {
+			fp.Category = "review"
+			fp.TargetRepetitions = storyPromptReviewRepetitions
+			review = append(review, rankedTarget{fingerprint: fp, urgency: urgency})
+		} else if st.ExposureCount < 3 {
+			fp.Category = "observe"
+			fp.TargetRepetitions = storyPromptObserveRepetitions
+			observe = append(observe, rankedTarget{fingerprint: fp, urgency: urgency})
+		} else {
+			fp.Category = "familiar"
+			fp.TargetRepetitions = storyPromptFamiliarRepetitions
+			familiar = append(familiar, fp)
+		}
+	}
+	byPriority := func(targets []rankedTarget) {
+		sort.SliceStable(targets, func(i, j int) bool {
+			if targets[i].urgency == targets[j].urgency {
+				if targets[i].fingerprint.Character == targets[j].fingerprint.Character {
+					return targets[i].fingerprint.Pinyin < targets[j].fingerprint.Pinyin
+				}
+				return targets[i].fingerprint.Character < targets[j].fingerprint.Character
+			}
+			return targets[i].urgency > targets[j].urgency
+		})
+		for i := range targets {
+			targets[i].fingerprint.Priority = i + 1
+		}
+	}
+	byPriority(review)
+	byPriority(observe)
+
+	result := make([]promptVocabularyFingerprint, 0, len(review)+len(observe)+len(familiar))
+	for _, t := range review {
+		result = append(result, t.fingerprint)
+	}
+	for _, t := range observe {
+		result = append(result, t.fingerprint)
+	}
+	result = append(result, familiar...)
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Character == result[j].Character {
+			return result[i].Pinyin < result[j].Pinyin
+		}
+		return result[i].Character < result[j].Character
+	})
+	return result
+}
+
+func (s *Server) childStoryPromptInputState(childID string, inputs *childStoryPlanInputs) (string, string, error) {
+	if inputs == nil {
+		return "", "", errors.New("missing story plan inputs")
+	}
+	algorithmVersion := strings.TrimSpace(s.promptAlgorithmVersion)
+	if algorithmVersion == "" {
+		algorithmVersion = childStoryPromptAlgorithmVersion
+	}
+	templateVersion := strings.TrimSpace(s.promptTemplateVersion)
+	if templateVersion == "" {
+		templateVersion = childStoryPromptTemplateVersion
+	}
+	starterPoolJSON, err := json.Marshal(gradedStarterPool)
+	if err != nil {
+		return "", "", err
+	}
+	starterPoolHash := sha256.Sum256(starterPoolJSON)
+	settings := promptGenerationSettings{
+		ReadingDurationMinutes: 10,
+		TargetCharsMin:         360,
+		TargetCharsMax:         450,
+		TargetSentencesMin:     16,
+		TargetSentencesMax:     20,
+		CharsPerSentenceMin:    18,
+		CharsPerSentenceMax:    24,
+		MasteredRatioMin:       90,
+		MasteredRatioMax:       92,
+		UnfamiliarRatioMin:     8,
+		UnfamiliarRatioMax:     10,
+		TotalTargetBudget:      storyPromptTotalBudget,
+		MaxReviewTargets:       storyPromptMaxReview,
+		MaxObserveTargets:      storyPromptMaxObserve,
+		MaxNewCandidates:       storyPromptMaxNew,
+		ReviewRepetitions:      storyPromptReviewRepetitions,
+		ObserveRepetitions:     storyPromptObserveRepetitions,
+		FamiliarRepetitions:    storyPromptFamiliarRepetitions,
+		ReviewThresholdPct:     int(storyPromptReviewThreshold * 100),
+		ScaffoldWords:          foundationalScaffoldWords,
+		StarterPoolHash:        hex.EncodeToString(starterPoolHash[:]),
+	}
+	unreadChars := make([]string, 0, len(inputs.UnreadStoryChars))
+	for ch := range inputs.UnreadStoryChars {
+		unreadChars = append(unreadChars, ch)
+	}
+	sort.Strings(unreadChars)
+	state := struct {
+		ChildID               string                        `json:"child_id"`
+		AlgorithmVersion      string                        `json:"algorithm_version"`
+		TemplateVersion       string                        `json:"template_version"`
+		Vocabulary            []childVocabStat              `json:"vocabulary"`
+		PlannedVocabulary     []promptVocabularyFingerprint `json:"planned_vocabulary"`
+		UnreadStoryCharacters []string                      `json:"unread_story_characters"`
+		Settings              promptGenerationSettings      `json:"settings"`
+	}{
+		ChildID:               childID,
+		AlgorithmVersion:      algorithmVersion,
+		TemplateVersion:       templateVersion,
+		Vocabulary:            inputs.Vocabulary,
+		PlannedVocabulary:     promptVocabularyFingerprints(inputs.Vocabulary, inputs.Now),
+		UnreadStoryCharacters: unreadChars,
+		Settings:              settings,
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return "", "", err
+	}
+	hash := sha256.Sum256(stateJSON)
+	return hex.EncodeToString(hash[:]), string(stateJSON), nil
+}
+
+func (s *Server) buildChildStoryPlan(ctx context.Context, childID string) (*childStoryPlanResult, error) {
+	inputs, err := s.loadChildStoryPlanInputs(ctx, childID)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildChildStoryPlanFromInputs(ctx, childID, inputs)
+}
+
+func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID string, inputs *childStoryPlanInputs) (*childStoryPlanResult, error) {
+	if inputs == nil {
+		return nil, errors.New("missing story plan inputs")
+	}
+	stats := inputs.Vocabulary
 
 	var forgettingReview []planTarget
 	var forgettingObserve []planTarget
 	familiarAnchors := []planTarget{}
 	seenChars := map[string]bool{}
-	now := time.Now().UTC()
+	now := inputs.Now
 	totalTracked := 0
 
 	for _, st := range stats {
@@ -1014,31 +1278,8 @@ func (s *Server) buildChildStoryPlan(ctx context.Context, childID string) (*chil
 
 	scaffoldChars := buildScaffoldCharSet(foundationalScaffoldWords)
 
-	// 收集书架上已发布但孩子尚未读完的故事字集，避免连续生成多篇故事时反复推荐同一批拓展生字
-	unreadStoryChars := map[string]bool{}
-	unreadRows, unreadErr := s.db.QueryContext(ctx, `
-		SELECT DISTINCT st.character
-		FROM stories s
-		JOIN story_versions sv ON sv.story_id = s.id AND sv.status = 'published'
-		JOIN story_sentences ss ON ss.version_id = sv.id
-		JOIN sentence_tokens st ON st.sentence_id = ss.id
-		WHERE s.status = 'published'
-		  AND NOT EXISTS (
-			SELECT 1 FROM reading_sessions rs
-			WHERE rs.child_id = ?
-			  AND rs.story_version_id = sv.id
-			  AND rs.status = 'completed'
-		  )
-	`, childID)
-	if unreadErr == nil {
-		for unreadRows.Next() {
-			var ch string
-			if err := unreadRows.Scan(&ch); err == nil && isSingleHanChar(ch) {
-				unreadStoryChars[ch] = true
-			}
-		}
-		_ = unreadRows.Close()
-	}
+	// Reuse the unread-story set captured with vocabulary for a coherent prompt snapshot.
+	unreadStoryChars := inputs.UnreadStoryChars
 
 	newCandidates := []planTarget{}
 	pickedNew := map[string]bool{}
@@ -1155,16 +1396,16 @@ func (s *Server) buildChildStoryPlan(ctx context.Context, childID string) (*chil
 			"weekly_read_count":           weeklyReadCount,
 			"total_read_minutes":          totalReadMinutes,
 			"reading_sessions":            readingSessions,
-			},
-			ReadingScience: map[string]any{
-				"reading_duration_minutes":     10,
-				"target_total_chars_min":       360,
-				"target_total_chars_max":       450,
-				"target_sentences_min":         16,
-				"target_sentences_max":         20,
-				"target_chars_per_sentence":    "18~24",
-				"mastered_ratio_pct":           "90%~92%",
-				"unfamiliar_ratio_pct":         "8%~10%",
+		},
+		ReadingScience: map[string]any{
+			"reading_duration_minutes":      10,
+			"target_total_chars_min":        360,
+			"target_total_chars_max":        450,
+			"target_sentences_min":          16,
+			"target_sentences_max":          20,
+			"target_chars_per_sentence":     "18~24",
+			"mastered_ratio_pct":            "90%~92%",
+			"unfamiliar_ratio_pct":          "8%~10%",
 			"target_unfamiliar_char_budget": totalBudget,
 		},
 		AvailableThemes:       content.BuiltinThemes,
@@ -1463,9 +1704,9 @@ func (s *Server) handleAdminDeleteStory(w http.ResponseWriter, r *http.Request) 
 		_ = os.RemoveAll(storyMediaPath)
 	}
 
-		writeJSON(w, http.StatusOK, map[string]any{
-			"deleted":               storyID,
-			"title":                 title,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":                 storyID,
+		"title":                   title,
 		"preserved_vocab_history": !hardDelete,
 	})
 }
@@ -2121,16 +2362,92 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) loadGistPromptSyncState(ctx context.Context) (*gistPromptSyncState, error) {
+	state := &gistPromptSyncState{}
+	err := s.db.QueryRowContext(ctx, `
+		SELECT input_hash, input_state_json, body_hash, prompt_body, version, synced_at
+		FROM gist_prompt_sync_state
+		WHERE state_key = ?
+	`, gistPromptSyncStateKey).Scan(
+		&state.InputHash, &state.InputStateJSON, &state.BodyHash,
+		&state.PromptBody, &state.Version, &state.SyncedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func (s *Server) saveGistPromptSyncState(ctx context.Context, state gistPromptSyncState) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO gist_prompt_sync_state
+			(state_key, input_hash, input_state_json, body_hash, prompt_body, version, synced_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(state_key) DO UPDATE SET
+			input_hash = excluded.input_hash,
+			input_state_json = excluded.input_state_json,
+			body_hash = excluded.body_hash,
+			prompt_body = excluded.prompt_body,
+			version = excluded.version,
+			synced_at = excluded.synced_at,
+			updated_at = CURRENT_TIMESTAMP
+	`, gistPromptSyncStateKey, state.InputHash, state.InputStateJSON, state.BodyHash,
+		state.PromptBody, state.Version, state.SyncedAt)
+	return err
+}
+
+func promptBodyHash(body string) string {
+	hash := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(hash[:])
+}
+
 func (s *Server) pushChildPromptToGist(ctx context.Context, childID, triggerType string) (*childStoryPlanResult, gistSyncStatus, error) {
 	// 串行化并发同步请求，避免旧请求后发先至覆盖新提示词快照
 	s.gistSyncMu.Lock()
 	defer s.gistSyncMu.Unlock()
 
-	recordStatus := func(st gistSyncStatus) {
-		s.lastGistSyncStatus = st
+	recordStatus := func(st gistSyncStatus) { s.lastGistSyncStatus = st }
+	inputs, err := s.loadChildStoryPlanInputs(ctx, childID)
+	if err != nil {
+		st := gistSyncStatus{Trigger: triggerType, Success: false, Error: "load story plan inputs failed"}
+		recordStatus(st)
+		return nil, st, err
+	}
+	inputHash, inputStateJSON, err := s.childStoryPromptInputState(childID, inputs)
+	if err != nil {
+		st := gistSyncStatus{Trigger: triggerType, Success: false, Error: "fingerprint story plan inputs failed"}
+		recordStatus(st)
+		return nil, st, err
+	}
+	previous, err := s.loadGistPromptSyncState(ctx)
+	if err != nil {
+		st := gistSyncStatus{Trigger: triggerType, Success: false, Error: "load Gist sync state failed"}
+		recordStatus(st)
+		return nil, st, err
+	}
+	if previous != nil {
+		if previous.Version > s.lastGistSyncVersion {
+			s.lastGistSyncVersion = previous.Version
+		}
+		if previous.InputHash == inputHash && previous.PromptBody != "" && previous.BodyHash == promptBodyHash(previous.PromptBody) {
+			plan := &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: previous.PromptBody}
+			st := gistSyncStatus{
+				Version: previous.Version, SyncedAt: previous.SyncedAt,
+				Success: true, Unchanged: true, Trigger: triggerType,
+			}
+			recordStatus(st)
+			return plan, st, nil
+		}
 	}
 
-	plan, err := s.buildChildStoryPlan(ctx, childID)
+	buildPlan := s.buildChildStoryPlanFromInputs
+	if s.buildPromptPlanForSync != nil {
+		buildPlan = s.buildPromptPlanForSync
+	}
+	plan, err := buildPlan(ctx, childID, inputs)
 	if err != nil || plan == nil || strings.TrimSpace(plan.StoryGenerationPrompt) == "" {
 		if err == nil {
 			err = errors.New("empty story generation prompt")
@@ -2140,72 +2457,90 @@ func (s *Server) pushChildPromptToGist(ctx context.Context, childID, triggerType
 		recordStatus(st)
 		return nil, st, err
 	}
+	st := s.syncGeneratedPromptToGist(ctx, childID, triggerType, inputHash, inputStateJSON, plan, previous)
+	recordStatus(st)
+	return plan, st, nil
+}
+
+// syncGeneratedPromptToGist only commits state after a successful PATCH, or when
+// an already-synced identical body makes the Gist update a successful no-op.
+func (s *Server) syncGeneratedPromptToGist(
+	ctx context.Context,
+	childID, triggerType, inputHash, inputStateJSON string,
+	plan *childStoryPlanResult,
+	previous *gistPromptSyncState,
+) gistSyncStatus {
+	body := plan.StoryGenerationPrompt
+	bodyHash := promptBodyHash(body)
+	if previous != nil && previous.PromptBody == body && previous.BodyHash == bodyHash {
+		state := gistPromptSyncState{
+			InputHash: inputHash, InputStateJSON: inputStateJSON,
+			BodyHash: previous.BodyHash, PromptBody: previous.PromptBody,
+			Version: previous.Version, SyncedAt: previous.SyncedAt,
+		}
+		if err := s.saveGistPromptSyncState(ctx, state); err != nil {
+			return gistSyncStatus{Version: previous.Version, SyncedAt: previous.SyncedAt, Trigger: triggerType, Success: false, Error: "persist unchanged prompt state failed: " + err.Error()}
+		}
+		return gistSyncStatus{
+			Version: previous.Version, SyncedAt: previous.SyncedAt,
+			Success: true, Unchanged: true, Trigger: triggerType,
+		}
+	}
+
+	githubToken := strings.TrimSpace(os.Getenv("GITHUB_GIST_TOKEN"))
+	if githubToken == "" {
+		return gistSyncStatus{
+			Version: s.lastGistSyncVersion, Trigger: triggerType, Success: false,
+			Error: "GITHUB_GIST_TOKEN 未配置",
+		}
+	}
 
 	loc := time.FixedZone("CST", 8*3600)
 	now := time.Now().In(loc)
 	updatedAt := now.Format("2006-01-02 15:04:05")
-
-	const gistID = "aa8591c33578eb903d881cd133ec8fc3"
-	githubToken := strings.TrimSpace(os.Getenv("GITHUB_GIST_TOKEN"))
-	if githubToken == "" {
-		st := gistSyncStatus{
-			SyncedAt: updatedAt,
-			Trigger:  triggerType,
-			Success:  false,
-			Error:    "GITHUB_GIST_TOKEN 未配置，仅生成本地最新提示词",
-		}
-		recordStatus(st)
-		return plan, st, nil
-	}
-
 	var versionNum int64
 	_, _ = fmt.Sscanf(now.Format("20060102150405"), "%d", &versionNum)
-	if versionNum <= s.lastGistSyncVersion {
-		versionNum = s.lastGistSyncVersion + 1
+	lastVersion := s.lastGistSyncVersion
+	if previous != nil && previous.Version > lastVersion {
+		lastVersion = previous.Version
+	}
+	if versionNum <= lastVersion {
+		versionNum = lastVersion + 1
 	}
 	versionStr := fmt.Sprintf("%d", versionNum)
 
-	// 仅写入脱敏后的短哈希标识，不向 Gist 暴露孩子真实姓名或原始 session_id
+	// 仅写入脱敏后的短哈希标识，不向 Gist 暴露孩子真实姓名或原始 session_id。
 	childHash := sha256.Sum256([]byte(childID))
 	childRef := hex.EncodeToString(childHash[:4])
-
 	metaHeader := fmt.Sprintf(
 		"<!-- READING_SYNC_META\nversion: %s\nupdated_at: %s\nchild_ref: %s\ntrigger: %s\n-->\n\n",
 		versionStr, updatedAt, childRef, triggerType,
 	)
-	fullContent := metaHeader + plan.StoryGenerationPrompt
-
+	fullContent := metaHeader + body
 	reqBody := map[string]any{
 		"description": fmt.Sprintf("自适应阅读 10 分钟科学配比 AI 提示词 (最新更新: %s [%s])", updatedAt, triggerType),
 		"files": map[string]any{
-			"next_prompt.md": map[string]string{
-				"content": fullContent,
-			},
+			"next_prompt.md": map[string]string{"content": fullContent},
 		},
 	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		log.Printf("[gist-sync] marshal body failed: %v", err)
-		st := gistSyncStatus{Version: versionNum, SyncedAt: updatedAt, Trigger: triggerType, Success: false, Error: err.Error()}
-		recordStatus(st)
-		return plan, st, nil
+		return gistSyncStatus{Version: versionNum, SyncedAt: updatedAt, Trigger: triggerType, Success: false, Error: err.Error()}
 	}
 
+	const gistID = "aa8591c33578eb903d881cd133ec8fc3"
 	apiBase := strings.TrimRight(strings.TrimSpace(s.gistAPIBaseURL), "/")
 	if apiBase == "" {
 		apiBase = "https://api.github.com/gists/" + gistID
 	}
-
 	backoff := s.gistSyncBackoff
 	if backoff <= 0 {
 		backoff = time.Second
 	}
-
 	client := &http.Client{Timeout: 10 * time.Second}
 	const maxAttempts = 3
 	var lastErr string
 	var lastHTTP int
-
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPatch, apiBase, strings.NewReader(string(bodyBytes)))
 		if reqErr != nil {
@@ -2226,69 +2561,50 @@ func (s *Server) pushChildPromptToGist(ctx context.Context, childID, triggerType
 			lastHTTP = resp.StatusCode
 			snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				s.lastGistSyncVersion = versionNum
-				st := gistSyncStatus{
-					Version:    versionNum,
-					SyncedAt:   updatedAt,
-					Success:    true,
-					HTTPStatus: resp.StatusCode,
-					Attempts:   attempt,
-					Trigger:    triggerType,
+				state := gistPromptSyncState{
+					InputHash: inputHash, InputStateJSON: inputStateJSON,
+					BodyHash: bodyHash, PromptBody: body,
+					Version: versionNum, SyncedAt: updatedAt,
 				}
-				recordStatus(st)
-				return plan, st, nil
+				if err := s.saveGistPromptSyncState(ctx, state); err != nil {
+					return gistSyncStatus{
+						Version: versionNum, SyncedAt: updatedAt, HTTPStatus: resp.StatusCode,
+						Attempts: attempt, Trigger: triggerType, Success: false,
+						Error: "Gist patched but sync state persistence failed: " + err.Error(),
+					}
+				}
+				s.lastGistSyncVersion = versionNum
+				return gistSyncStatus{
+					Version: versionNum, SyncedAt: updatedAt, Success: true,
+					HTTPStatus: resp.StatusCode, Attempts: attempt, Trigger: triggerType,
+				}
 			}
 			lastErr = fmt.Sprintf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(snippetBytes)))
 			log.Printf("[gist-sync] attempt %d/%d failed: %s", attempt, maxAttempts, lastErr)
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-				st := gistSyncStatus{
-					Version:    versionNum,
-					SyncedAt:   updatedAt,
-					Success:    false,
-					HTTPStatus: lastHTTP,
-					Attempts:   attempt,
-					Trigger:    triggerType,
-					Error:      lastErr,
+				return gistSyncStatus{
+					Version: versionNum, SyncedAt: updatedAt, HTTPStatus: lastHTTP,
+					Attempts: attempt, Trigger: triggerType, Success: false, Error: lastErr,
 				}
-				recordStatus(st)
-				return plan, st, nil
 			}
 		}
-
 		if attempt < maxAttempts {
 			wait := backoff * time.Duration(1<<(attempt-1))
 			select {
 			case <-ctx.Done():
-				lastErr = ctx.Err().Error()
-				st := gistSyncStatus{
-					Version:    versionNum,
-					SyncedAt:   updatedAt,
-					Success:    false,
-					HTTPStatus: lastHTTP,
-					Attempts:   attempt,
-					Trigger:    triggerType,
-					Error:      lastErr,
+				return gistSyncStatus{
+					Version: versionNum, SyncedAt: updatedAt, HTTPStatus: lastHTTP,
+					Attempts: attempt, Trigger: triggerType, Success: false, Error: ctx.Err().Error(),
 				}
-				recordStatus(st)
-				return plan, st, nil
 			case <-time.After(wait):
 			}
 		}
 	}
-
-	st := gistSyncStatus{
-		Version:    versionNum,
-		SyncedAt:   updatedAt,
-		Success:    false,
-		HTTPStatus: lastHTTP,
-		Attempts:   maxAttempts,
-		Trigger:    triggerType,
-		Error:      lastErr,
+	return gistSyncStatus{
+		Version: versionNum, SyncedAt: updatedAt, HTTPStatus: lastHTTP,
+		Attempts: maxAttempts, Trigger: triggerType, Success: false, Error: lastErr,
 	}
-	recordStatus(st)
-	return plan, st, nil
 }
 
 func (s *Server) handleAdminGistPushPrompt(w http.ResponseWriter, r *http.Request) {
@@ -2819,35 +3135,35 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 		`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingVersionID)
 		if err == nil && existingID != "" {
 			var existingImageURLs []string
-				if existingVersionID != "" {
-					rows, qErr := s.db.QueryContext(ctx, "SELECT COALESCE(image_url, '') FROM story_sentences WHERE version_id = ? ORDER BY sequence_index ASC", existingVersionID)
-					if qErr == nil {
+			if existingVersionID != "" {
+				rows, qErr := s.db.QueryContext(ctx, "SELECT COALESCE(image_url, '') FROM story_sentences WHERE version_id = ? ORDER BY sequence_index ASC", existingVersionID)
+				if qErr == nil {
 					for rows.Next() {
 						var iu string
 						if rows.Scan(&iu) == nil {
 							existingImageURLs = append(existingImageURLs, iu)
 						}
 					}
-						_ = rows.Close()
-					}
+					_ = rows.Close()
 				}
-				remoteAnimURL := gistStoryAnimationURL(payload)
-				if remoteAnimURL != "" && remoteAnimURL != existingAnimURL {
-					mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, s.newSSRFProtectedImageClient(), existingID, remoteAnimURL)
-					if mediaURL != "" {
-						if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, existingID); dbErr != nil {
-							if targetPath != "" {
-								_ = os.Remove(targetPath)
-							}
-						} else {
-							existingAnimURL = mediaURL
-							if targetName != "" {
-								removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", existingID), targetName)
-							}
+			}
+			remoteAnimURL := gistStoryAnimationURL(payload)
+			if remoteAnimURL != "" && remoteAnimURL != existingAnimURL {
+				mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, s.newSSRFProtectedImageClient(), existingID, remoteAnimURL)
+				if mediaURL != "" {
+					if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, existingID); dbErr != nil {
+						if targetPath != "" {
+							_ = os.Remove(targetPath)
+						}
+					} else {
+						existingAnimURL = mediaURL
+						if targetName != "" {
+							removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", existingID), targetName)
 						}
 					}
 				}
-				return &gistImportResult{
+			}
+			return &gistImportResult{
 				Status:            "already_imported",
 				Version:           verStr,
 				ImportedStoryID:   existingID,

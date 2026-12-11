@@ -46,6 +46,31 @@ func seedTestStory(t *testing.T, srv *Server, storyID string) {
 	}
 }
 
+func seedPromptVocabulary(t *testing.T, srv *Server, storyID, character, pinyin, word string) {
+	t.Helper()
+	seedTestStory(t, srv, storyID)
+	versionID := storyID + "_v1"
+	sentenceID := storyID + "_sentence"
+	sessionID := storyID + "_session"
+	viewID := storyID + "_view"
+	tokenID := storyID + "_token"
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES (?, ?, 1, ?, ?, 'published')`, versionID, storyID, word, "chk_"+storyID); err != nil {
+		t.Fatalf("seed prompt vocabulary version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES (?, ?, 0, ?)`, sentenceID, versionID, word); err != nil {
+		t.Fatalf("seed prompt vocabulary sentence: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index) VALUES (?, ?, 0, ?, ?, ?, 0)`, tokenID, sentenceID, character, pinyin, word); err != nil {
+		t.Fatalf("seed prompt vocabulary token: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status, pinyin_hint_enabled) VALUES (?, 'child_default_liuliu', ?, 'solo', 'completed', 0)`, sessionID, versionID); err != nil {
+		t.Fatalf("seed prompt vocabulary session: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, dwell_time_ms, is_valid) VALUES (?, ?, ?, ?, 5000, 1)`, viewID, sessionID, sentenceID, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("seed prompt vocabulary view: %v", err)
+	}
+}
+
 func buildAnimationUploadReq(t *testing.T, storyID, pin, filename string, payload []byte) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
@@ -638,8 +663,195 @@ func TestGistPromptSyncRetriesRecordsStatusAndRedactsChildName(t *testing.T) {
 	}
 	firstVer := srv.lastGistSyncVersion
 	srv.syncSessionPromptToGist("sess_gs", "completed", "finished")
-	if srv.lastGistSyncVersion <= firstVer {
-		t.Fatalf("expected strictly monotonic version on consecutive syncs: %d -> %d", firstVer, srv.lastGistSyncVersion)
+	if attempts != 2 {
+		t.Fatalf("expected unchanged prompt to skip another Gist upload, got %d requests", attempts)
+	}
+	if srv.lastGistSyncVersion != firstVer || !srv.lastGistSyncStatus.Unchanged {
+		t.Fatalf("expected unchanged prompt to keep version %d, got version=%d status=%+v", firstVer, srv.lastGistSyncVersion, srv.lastGistSyncStatus)
+	}
+}
+
+func TestGistPromptSyncPersistsInputAndBodyState(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "test.db")
+	openServer := func() (*Server, func()) {
+		conn, err := db.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		srv := &Server{
+			db:                     conn,
+			promptAlgorithmVersion: childStoryPromptAlgorithmVersion,
+			promptTemplateVersion:  childStoryPromptTemplateVersion,
+			gistSyncBackoff:        time.Millisecond,
+		}
+		return srv, func() { _ = conn.Close() }
+	}
+
+	var patchRequests int
+	var failPatch bool
+	var gistBodies []string
+	mockGist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		patchRequests++
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode PATCH payload: %v", err)
+		}
+		if files, ok := payload["files"].(map[string]any); ok {
+			if prompt, ok := files["next_prompt.md"].(map[string]any); ok {
+				if body, ok := prompt["content"].(string); ok {
+					gistBodies = append(gistBodies, body)
+				}
+			}
+		}
+		if failPatch {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"aa8591c33578eb903d881cd133ec8fc3"}`))
+	}))
+	defer mockGist.Close()
+	t.Setenv("GITHUB_GIST_TOKEN", "test_token_only")
+
+	srv, closeDB := openServer()
+	t.Cleanup(closeDB)
+	srv.gistAPIBaseURL = mockGist.URL
+	generated := 0
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, inputs *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		generated++
+		prompt := "baseline prompt"
+		if len(inputs.Vocabulary) > 0 {
+			prompt = "vocabulary prompt: " + inputs.Vocabulary[0].Character
+		}
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: prompt}, nil
+	}
+
+	_, firstStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !firstStatus.Success || firstStatus.Unchanged {
+		t.Fatalf("first sync should generate and upload: status=%+v err=%v", firstStatus, err)
+	}
+	if generated != 1 || patchRequests != 1 {
+		t.Fatalf("first sync should generate once and PATCH once, generated=%d PATCHes=%d", generated, patchRequests)
+	}
+	firstState, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || firstState == nil {
+		t.Fatalf("load initial state: state=%+v err=%v", firstState, err)
+	}
+	if firstState.PromptBody != "baseline prompt" || firstState.Version != firstStatus.Version {
+		t.Fatalf("unexpected initial state: %+v", firstState)
+	}
+	closeDB()
+
+	// Reopen the same SQLite database with a fresh Server. If input persistence works,
+	// the generator below must never be reached for the unchanged input snapshot.
+	srv, closeDB = openServer()
+	t.Cleanup(closeDB)
+	srv.gistAPIBaseURL = mockGist.URL
+	srv.buildPromptPlanForSync = func(context.Context, string, *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		t.Fatal("generator called for unchanged persisted input")
+		return nil, nil
+	}
+	_, unchangedStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !unchangedStatus.Success || !unchangedStatus.Unchanged {
+		t.Fatalf("unchanged input should skip generation and sync: status=%+v err=%v", unchangedStatus, err)
+	}
+	if patchRequests != 1 || unchangedStatus.Version != firstState.Version {
+		t.Fatalf("unchanged input should retain version %d and avoid PATCH, status=%+v PATCHes=%d", firstState.Version, unchangedStatus, patchRequests)
+	}
+
+	// Algorithm changes are part of the input fingerprint even if the generated body is identical.
+	generated = 0
+	srv.promptAlgorithmVersion = "test-algorithm-v2"
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, _ *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		generated++
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: "baseline prompt"}, nil
+	}
+	_, sameBodyStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !sameBodyStatus.Success || !sameBodyStatus.Unchanged {
+		t.Fatalf("changed algorithm with identical body should persist as no-op: status=%+v err=%v", sameBodyStatus, err)
+	}
+	stateAfterAlgorithmChange, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || stateAfterAlgorithmChange == nil {
+		t.Fatalf("load state after algorithm change: state=%+v err=%v", stateAfterAlgorithmChange, err)
+	}
+	if generated != 1 || patchRequests != 1 || stateAfterAlgorithmChange.InputHash == firstState.InputHash || stateAfterAlgorithmChange.Version != firstState.Version {
+		t.Fatalf("algorithm change should regenerate, update input fingerprint, and retain version without PATCH: generated=%d PATCHes=%d state=%+v", generated, patchRequests, stateAfterAlgorithmChange)
+	}
+
+	// Vocabulary data changes the input and resulting body, so it must upload a new version.
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, inputs *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		generated++
+		prompt := "baseline prompt"
+		if len(inputs.Vocabulary) > 0 {
+			prompt = "vocabulary prompt: " + inputs.Vocabulary[0].Character
+		}
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: prompt}, nil
+	}
+	seedPromptVocabulary(t, srv, "story_prompt_vocab_change", "桥", "qiáo", "石桥")
+	_, changedBodyStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !changedBodyStatus.Success || changedBodyStatus.Unchanged {
+		t.Fatalf("vocabulary change should produce a new synchronized body: status=%+v err=%v", changedBodyStatus, err)
+	}
+	stateAfterVocabularyChange, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || stateAfterVocabularyChange == nil {
+		t.Fatalf("load state after vocabulary change: state=%+v err=%v", stateAfterVocabularyChange, err)
+	}
+	if stateAfterVocabularyChange.PromptBody != "vocabulary prompt: 桥" || stateAfterVocabularyChange.Version <= firstState.Version || patchRequests != 2 {
+		t.Fatalf("vocabulary change should update body, version, and Gist exactly once: state=%+v PATCHes=%d", stateAfterVocabularyChange, patchRequests)
+	}
+
+	// A failed PATCH must leave the last successful snapshot intact for a later retry.
+	srv.promptTemplateVersion = "test-template-v2"
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, _ *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: "retry after PATCH failure"}, nil
+	}
+	failPatch = true
+	_, failedPatchStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || failedPatchStatus.Success || failedPatchStatus.Attempts != 3 {
+		t.Fatalf("expected failed PATCH with three attempts: status=%+v err=%v", failedPatchStatus, err)
+	}
+	stateAfterFailedPatch, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || stateAfterFailedPatch == nil || *stateAfterFailedPatch != *stateAfterVocabularyChange {
+		t.Fatalf("failed PATCH must preserve previous state: before=%+v after=%+v err=%v", stateAfterVocabularyChange, stateAfterFailedPatch, err)
+	}
+
+	failPatch = false
+	_, retryStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !retryStatus.Success || retryStatus.Unchanged || patchRequests != 6 {
+		t.Fatalf("retry should upload changed body after failed PATCH: status=%+v PATCHes=%d err=%v", retryStatus, patchRequests, err)
+	}
+	stateAfterRetry, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || stateAfterRetry == nil || stateAfterRetry.PromptBody != "retry after PATCH failure" || stateAfterRetry.Version <= stateAfterVocabularyChange.Version {
+		t.Fatalf("successful retry should commit new state: state=%+v err=%v", stateAfterRetry, err)
+	}
+
+	// A persistence failure after a successful PATCH also leaves the saved snapshot unchanged.
+	srv.promptTemplateVersion = "test-template-v3"
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, _ *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: "retry after persistence failure"}, nil
+	}
+	if _, err := srv.db.Exec(`CREATE TRIGGER fail_gist_prompt_state_update BEFORE UPDATE ON gist_prompt_sync_state BEGIN SELECT RAISE(ABORT, 'forced persistence failure'); END`); err != nil {
+		t.Fatalf("create state failure trigger: %v", err)
+	}
+	_, failedPersistenceStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || failedPersistenceStatus.Success || failedPersistenceStatus.HTTPStatus != http.StatusOK {
+		t.Fatalf("expected Gist success but state persistence failure: status=%+v err=%v", failedPersistenceStatus, err)
+	}
+	stateAfterFailedPersistence, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || stateAfterFailedPersistence == nil || *stateAfterFailedPersistence != *stateAfterRetry {
+		t.Fatalf("persistence failure must preserve previous state: before=%+v after=%+v err=%v", stateAfterRetry, stateAfterFailedPersistence, err)
+	}
+	if _, err := srv.db.Exec(`DROP TRIGGER fail_gist_prompt_state_update`); err != nil {
+		t.Fatalf("drop state failure trigger: %v", err)
+	}
+	_, persistenceRetryStatus, err := srv.pushChildPromptToGist(context.Background(), "child_default_liuliu", "test")
+	if err != nil || !persistenceRetryStatus.Success || persistenceRetryStatus.Unchanged {
+		t.Fatalf("retry after persistence failure should sync and commit state: status=%+v err=%v", persistenceRetryStatus, err)
+	}
+	finalState, err := srv.loadGistPromptSyncState(context.Background())
+	if err != nil || finalState == nil || finalState.PromptBody != "retry after persistence failure" || finalState.Version <= stateAfterRetry.Version {
+		t.Fatalf("successful persistence retry should commit latest state: state=%+v err=%v", finalState, err)
 	}
 }
 
