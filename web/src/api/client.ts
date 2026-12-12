@@ -12,6 +12,9 @@ export interface StorySummary {
   theme: string;
   description: string;
   cover_url: string;
+  animation_url?: string;
+  animation_download_status?: string;
+  animation_download_error?: string;
   latest_version_id: string;
   version_number: number;
   sentence_count: number;
@@ -49,6 +52,9 @@ export interface StoryVersionDetail {
   theme: string;
   description: string;
   cover_url: string;
+  animation_url?: string;
+  animation_download_status?: string;
+  animation_download_error?: string;
   sentences: StorySentence[];
 }
 
@@ -154,6 +160,9 @@ export interface GistStoryPullResponse {
   image_count: number;
   lines_per_image: string;
   cover_url?: string;
+  animation_url?: string;
+  animation_download_status?: string;
+  animation_download_error?: string;
   image_urls?: string[];
   source: string;
 }

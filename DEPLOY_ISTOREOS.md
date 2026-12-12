@@ -16,6 +16,7 @@
 | **外接存储路径** | 默认 `/mnt/sda1/reader`（若盘符为 `sdb1` 则对应 `/mnt/sdb1/reader`） | 必须先探测实际挂载点并创建 `.reader-disk` 标记文件；**未检测到 `.reader-disk` 严禁启动服务** |
 | **临时目录 (`TMPDIR`)** | 路由器默认 `/tmp` 为内存盘（tmpfs） | 必须将环境变量 `TMPDIR` 指向外接硬盘 `/mnt/sda1/reader/tmp`，防止上传/解压撑爆内存触发 OOM |
 | **网络与安全** | 仅监听局域网 LAN IP（默认 `192.168.100.1:8380`） | 严禁绑定到公网 WAN 接口；监护人接口（`/api/v1/admin/*`）受 `guardian_pin`（默认 `1234`）保护 |
+| **故事动画剪辑** | Gist 带时间范围的 MP4 动画会在后台用 FFmpeg 裁剪 | 必须预装同时提供 `ffmpeg` 与 `ffprobe` 的软件包，并确保两者位于 Reader 服务 `PATH` 中；否则该动画不会排入下载队列 |
 
 ---
 
@@ -35,6 +36,12 @@ uci get network.lan.ipaddr || ip -4 addr show br-lan
 
 # 4. 探测外接硬盘挂载点与剩余空间 (确认 /mnt/sda1 或 /mnt/sdb1 已挂载且剩余空间 > 1024MB)
 df -m | grep -E '/mnt/sd|/mnt/nvme|/mnt/mmc'
+
+# 5. 确认动画剪辑依赖已预装且对 procd 服务可用
+command -v ffmpeg
+command -v ffprobe
+ffmpeg -version | head -n 1
+ffprobe -version | head -n 1
 ```
 
 **判断准则**：

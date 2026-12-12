@@ -8,6 +8,8 @@
 
 - **硬件与内存约束**：面向 2 GB 内存、无 Swap、BusyBox 的 iStoreOS 环境设计；采用 Go 单体静态二进制（内嵌前端构建产物）+ SQLite 3（WAL 模式，限制最大连接数与页面缓存），并通过 `procd` 设置 `GOMEMLIMIT=120MiB GOGC=50`，常驻内存控制在 `< 30 MB`。
 - **外接硬盘挂载保护**：启动时强制检查 `/mnt/sda1/reader/.reader-disk` 挂载标记文件；未挂载时拒绝启动，并将 `TMPDIR` 与 SQLite `temp_store` 指向外接硬盘 `/mnt/sda1/reader/tmp`，防止误写路由器闪存或内存盘。
+- **故事专属动画后台下载**：Gist 导入先保存故事，再将远程动画加入 SQLite 持久队列；带 `start`/`end` 的 MP4 仅请求 HTTP Range 字节区间并用 FFmpeg 裁剪目标连续片段，不下载整部源视频。任务在服务重启后恢复，完成后把本地媒体 URL 写回故事。
+- **动画剪辑运行依赖**：iStoreOS 需预装提供 `ffmpeg` 和 `ffprobe` 的 FFmpeg 软件包，并确保两个可执行文件都在 Reader 服务的 `PATH` 中。部署后可运行 `command -v ffmpeg` 与 `command -v ffprobe` 检查；缺少任一工具时，带时间范围的动画不会入队。
 - **完整应用升级包**：GitHub Release 同时提供 amd64/arm64 服务二进制、`reader-runtime.tar.gz` 和统一 `checksums.txt`。前端、Go 服务及 SQL 迁移随静态二进制交付；`tools/*.py`、`reader_menu.sh` 与部署辅助文件随版本化运行时包交付。更新器在外接盘暂存并分别校验 SHA256，预检新二进制后原子切换；健康检查失败时回滚二进制与运行时指针。升级不覆盖 `config.json`、`data/`、`media/` 或 `backups/`。
 - **局域网离线队列（IndexedDB）**：不依赖公网 HTTPS 与 Service Worker，前端使用 `IndexedDB`（`web/src/queue/offlineQueue.ts`）缓存 `sentence_views`、`character_events`、`audio_events`、`visibility_events`，断网重连后自动批量幂等同步。
 - **多音字上下文注音与不可变故事版本**：`tools/story_packager.py` 在内容生产阶段完成分词、变调/轻声及多音字语境校验（如“通行/行走 `xíng`” vs “一行脚印/银行 `háng`”；“看着 `zhe`” vs “着急 `zháo`”），并在入库时校验 `story_versions.checksum` 防止历史行为指向被篡改的文本。

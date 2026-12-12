@@ -681,7 +681,14 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
         setPageImages({});
       }
 
-      const animHint = resolveStoryAnimationUrl(res) ? '（含专属动画）' : '';
+      const animStatus = res.animation_download_status || '';
+      const animHint = ['queued', 'running'].includes(animStatus)
+        ? '（专属动画已排入后台下载）'
+        : animStatus === 'failed'
+          ? `（专属动画下载未能启动：${res.animation_download_error || '请检查动画链接和设备存储'}）`
+          : resolveStoryAnimationUrl(res)
+            ? '（含专属动画）'
+            : '';
 
       if (res.status === 'already_imported') {
         const shouldForce = window.confirm(

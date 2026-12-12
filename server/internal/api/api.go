@@ -64,6 +64,7 @@ type Server struct {
 	lastGistSyncVersion    int64
 	lastGistSyncStatus     gistSyncStatus
 	gistSyncBackoff        time.Duration
+	storyAnimationWake     chan struct{}
 	buildPromptPlanForSync func(context.Context, string, *childStoryPlanInputs) (*childStoryPlanResult, error)
 }
 
@@ -112,6 +113,7 @@ func NewServer(cfg *config.Config, dbConn *sql.DB, webFS fs.FS) *Server {
 		updater:                updater.New(cfg),
 		promptAlgorithmVersion: childStoryPromptAlgorithmVersion,
 		promptTemplateVersion:  childStoryPromptTemplateVersion,
+		storyAnimationWake:     make(chan struct{}, 1),
 	}
 	go srv.precacheAllPublishedStories()
 	srv.StartDailyStorySyncWorker()
@@ -2022,6 +2024,8 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 		           COALESCE(s.cover_url, '')
 		       ) AS cover_url,
 		       COALESCE(s.animation_url, ''), COALESCE(s.created_at, ''),
+		       COALESCE((SELECT status FROM story_animation_downloads WHERE story_id = s.id), CASE WHEN COALESCE(s.animation_url, '') <> '' THEN 'succeeded' ELSE '' END),
+		       COALESCE((SELECT last_error FROM story_animation_downloads WHERE story_id = s.id), ''),
 		       sv.id AS version_id, sv.version_number,
 		       (SELECT COUNT(*) FROM story_sentences ss WHERE ss.version_id = sv.id) AS sentence_count
 		FROM stories s
@@ -2040,20 +2044,22 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = rows.Close() }()
 
 	type storyItem struct {
-		ID                string `json:"id"`
-		Title             string `json:"title"`
-		Theme             string `json:"theme"`
-		Description       string `json:"description"`
-		CoverURL          string `json:"cover_url"`
-		AnimationURL      string `json:"animation_url,omitempty"`
-		CreatedAt         string `json:"created_at,omitempty"`
-		LatestVersionID   string `json:"latest_version_id"`
-		VersionNumber     int    `json:"version_number"`
-		SentenceCount     int    `json:"sentence_count"`
-		ActiveSessionID   string `json:"active_session_id,omitempty"`
-		ResumeSentenceIdx int    `json:"resume_sentence_index"`
-		ReviewCharCount   int    `json:"review_char_count"`
-		RecommendedReason string `json:"recommended_reason,omitempty"`
+		ID                      string `json:"id"`
+		Title                   string `json:"title"`
+		Theme                   string `json:"theme"`
+		Description             string `json:"description"`
+		CoverURL                string `json:"cover_url"`
+		AnimationURL            string `json:"animation_url,omitempty"`
+		AnimationDownloadStatus string `json:"animation_download_status,omitempty"`
+		AnimationDownloadError  string `json:"animation_download_error,omitempty"`
+		CreatedAt               string `json:"created_at,omitempty"`
+		LatestVersionID         string `json:"latest_version_id"`
+		VersionNumber           int    `json:"version_number"`
+		SentenceCount           int    `json:"sentence_count"`
+		ActiveSessionID         string `json:"active_session_id,omitempty"`
+		ResumeSentenceIdx       int    `json:"resume_sentence_index"`
+		ReviewCharCount         int    `json:"review_char_count"`
+		RecommendedReason       string `json:"recommended_reason,omitempty"`
 	}
 
 	list := []storyItem{}
@@ -2061,7 +2067,7 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 		var st storyItem
 		if err := rows.Scan(
 			&st.ID, &st.Title, &st.Theme, &st.Description, &st.CoverURL,
-			&st.AnimationURL, &st.CreatedAt,
+			&st.AnimationURL, &st.CreatedAt, &st.AnimationDownloadStatus, &st.AnimationDownloadError,
 			&st.LatestVersionID, &st.VersionNumber, &st.SentenceCount,
 		); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -2121,15 +2127,18 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 	}
 	storyID, versionID := parts[0], parts[2]
 
-	var title, theme, desc, coverURL, animationURL string
+	var title, theme, desc, coverURL, animationURL, animationDownloadStatus, animationDownloadError string
 	var versionNum int
 	err := s.db.QueryRowContext(r.Context(), `
 		SELECT s.title, COALESCE(s.theme, ''), COALESCE(s.description, ''), COALESCE(s.cover_url, ''),
-		       COALESCE(s.animation_url, ''), sv.version_number
+		       COALESCE(s.animation_url, ''),
+		       COALESCE((SELECT status FROM story_animation_downloads WHERE story_id = s.id), CASE WHEN COALESCE(s.animation_url, '') <> '' THEN 'succeeded' ELSE '' END),
+		       COALESCE((SELECT last_error FROM story_animation_downloads WHERE story_id = s.id), ''),
+		       sv.version_number
 		FROM stories s
 		JOIN story_versions sv ON sv.story_id = s.id
 		WHERE s.id = ? AND sv.id = ?
-	`, storyID, versionID).Scan(&title, &theme, &desc, &coverURL, &animationURL, &versionNum)
+	`, storyID, versionID).Scan(&title, &theme, &desc, &coverURL, &animationURL, &animationDownloadStatus, &animationDownloadError, &versionNum)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "story version not found")
@@ -2237,15 +2246,17 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"story_id":       storyID,
-		"version_id":     versionID,
-		"version_number": versionNum,
-		"title":          title,
-		"theme":          theme,
-		"description":    desc,
-		"cover_url":      coverURL,
-		"animation_url":  animationURL,
-		"sentences":      sentences,
+		"story_id":                  storyID,
+		"version_id":                versionID,
+		"version_number":            versionNum,
+		"title":                     title,
+		"theme":                     theme,
+		"description":               desc,
+		"cover_url":                 coverURL,
+		"animation_url":             animationURL,
+		"animation_download_status": animationDownloadStatus,
+		"animation_download_error":  animationDownloadError,
+		"sentences":                 sentences,
 	})
 }
 
@@ -2763,23 +2774,25 @@ func isYouTubeStoryAnimationURL(rawURL string) bool {
 }
 
 type gistImportResult struct {
-	Status            string   `json:"status"`
-	Version           string   `json:"version"`
-	ImportedStoryID   string   `json:"imported_story_id,omitempty"`
-	ImportedVersionID string   `json:"imported_version_id,omitempty"`
-	VersionNumber     int      `json:"version_number,omitempty"`
-	Title             string   `json:"title"`
-	Theme             string   `json:"theme"`
-	Description       string   `json:"description"`
-	RawText           string   `json:"raw_text"`
-	Sentences         []string `json:"sentences"`
-	SentenceCount     int      `json:"sentence_count"`
-	ImageCount        int      `json:"image_count"`
-	LinesPerImage     string   `json:"lines_per_image"`
-	CoverURL          string   `json:"cover_url,omitempty"`
-	AnimationURL      string   `json:"animation_url,omitempty"`
-	ImageURLs         []string `json:"image_urls,omitempty"`
-	Source            string   `json:"source"`
+	Status                  string   `json:"status"`
+	Version                 string   `json:"version"`
+	ImportedStoryID         string   `json:"imported_story_id,omitempty"`
+	ImportedVersionID       string   `json:"imported_version_id,omitempty"`
+	VersionNumber           int      `json:"version_number,omitempty"`
+	Title                   string   `json:"title"`
+	Theme                   string   `json:"theme"`
+	Description             string   `json:"description"`
+	RawText                 string   `json:"raw_text"`
+	Sentences               []string `json:"sentences"`
+	SentenceCount           int      `json:"sentence_count"`
+	ImageCount              int      `json:"image_count"`
+	LinesPerImage           string   `json:"lines_per_image"`
+	CoverURL                string   `json:"cover_url,omitempty"`
+	AnimationURL            string   `json:"animation_url,omitempty"`
+	AnimationDownloadStatus string   `json:"animation_download_status,omitempty"`
+	AnimationDownloadError  string   `json:"animation_download_error,omitempty"`
+	ImageURLs               []string `json:"image_urls,omitempty"`
+	Source                  string   `json:"source"`
 }
 
 func extractMetaField(content, fieldName string) string {
@@ -3129,10 +3142,10 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 				(SELECT sv.id FROM story_versions sv WHERE sv.story_id = s.id AND sv.status = 'published' ORDER BY sv.version_number DESC LIMIT 1),
 				''
 			)
-			FROM stories s
-			WHERE s.description LIKE ? AND s.status != 'deleted'
-			LIMIT 1
-		`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingVersionID)
+				FROM stories s
+				WHERE s.description LIKE ? AND s.status != 'deleted'
+				LIMIT 1
+			`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingVersionID)
 		if err == nil && existingID != "" {
 			var existingImageURLs []string
 			if existingVersionID != "" {
@@ -3148,7 +3161,8 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 				}
 			}
 			remoteAnimURL := gistStoryAnimationURL(payload)
-			if remoteAnimURL != "" && remoteAnimURL != existingAnimURL {
+			animationDownloadStatus, animationDownloadError := "", ""
+			if remoteAnimURL != "" && isYouTubeStoryAnimationURL(remoteAnimURL) && remoteAnimURL != existingAnimURL {
 				mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, s.newSSRFProtectedImageClient(), existingID, remoteAnimURL)
 				if mediaURL != "" {
 					if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, existingID); dbErr != nil {
@@ -3163,20 +3177,32 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 					}
 				}
 			}
+			if remoteAnimURL != "" && !isYouTubeStoryAnimationURL(remoteAnimURL) {
+				animationDownloadStatus, err = s.enqueueStoryAnimationDownload(ctx, existingID, remoteAnimURL)
+				if err != nil {
+					animationDownloadStatus = "failed"
+					animationDownloadError = err.Error()
+				}
+			}
+			if animationDownloadStatus == "" && existingAnimURL != "" {
+				animationDownloadStatus = "succeeded"
+			}
 			return &gistImportResult{
-				Status:            "already_imported",
-				Version:           verStr,
-				ImportedStoryID:   existingID,
-				ImportedVersionID: existingVersionID,
-				Title:             existingTitle,
-				Theme:             payload.Theme,
-				Description:       payload.Description,
-				RawText:           strings.Join(rawSentences, "\n"),
-				Sentences:         rawSentences,
-				SentenceCount:     len(rawSentences),
-				AnimationURL:      existingAnimURL,
-				ImageURLs:         existingImageURLs,
-				Source:            sourceUsed,
+				Status:                  "already_imported",
+				Version:                 verStr,
+				ImportedStoryID:         existingID,
+				ImportedVersionID:       existingVersionID,
+				Title:                   existingTitle,
+				Theme:                   payload.Theme,
+				Description:             payload.Description,
+				RawText:                 strings.Join(rawSentences, "\n"),
+				Sentences:               rawSentences,
+				SentenceCount:           len(rawSentences),
+				AnimationURL:            existingAnimURL,
+				AnimationDownloadStatus: animationDownloadStatus,
+				AnimationDownloadError:  animationDownloadError,
+				ImageURLs:               existingImageURLs,
+				Source:                  sourceUsed,
 			}, nil
 		}
 	}
@@ -3325,20 +3351,33 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 
 	remoteAnimURL := gistStoryAnimationURL(payload)
 	localAnimURL := ""
+	animationDownloadStatus, animationDownloadError := "", ""
 	if remoteAnimURL != "" {
-		mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, imgClient, manifest.StoryID, remoteAnimURL)
-		if mediaURL != "" {
-			if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, manifest.StoryID); dbErr != nil {
-				if targetPath != "" {
-					_ = os.Remove(targetPath)
-				}
-			} else {
-				localAnimURL = mediaURL
-				if targetName != "" {
-					removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", manifest.StoryID), targetName)
+		if isYouTubeStoryAnimationURL(remoteAnimURL) {
+			mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, imgClient, manifest.StoryID, remoteAnimURL)
+			if mediaURL != "" {
+				if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET animation_url = ? WHERE id = ?", mediaURL, manifest.StoryID); dbErr != nil {
+					if targetPath != "" {
+						_ = os.Remove(targetPath)
+					}
+				} else {
+					localAnimURL = mediaURL
+					if targetName != "" {
+						removeOtherRewardAnimations(filepath.Join(s.cfg.MediaDir(), "stories", manifest.StoryID), targetName)
+					}
 				}
 			}
+		} else {
+			var queueErr error
+			animationDownloadStatus, queueErr = s.enqueueStoryAnimationDownload(ctx, manifest.StoryID, remoteAnimURL)
+			if queueErr != nil {
+				animationDownloadStatus = "failed"
+				animationDownloadError = queueErr.Error()
+			}
 		}
+	}
+	if localAnimURL != "" {
+		animationDownloadStatus = "succeeded"
 	}
 
 	go s.precacheStoryVersionAudio(manifest.VersionID)
@@ -3354,23 +3393,25 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 	}
 
 	return &gistImportResult{
-		Status:            "imported",
-		Version:           verStr,
-		ImportedStoryID:   manifest.StoryID,
-		ImportedVersionID: manifest.VersionID,
-		VersionNumber:     manifest.VersionNumber,
-		Title:             manifest.Title,
-		Theme:             manifest.Theme,
-		Description:       manifest.Description,
-		RawText:           strings.Join(rawSentences, "\n"),
-		Sentences:         rawSentences,
-		SentenceCount:     len(manifest.Sentences),
-		ImageCount:        imgCount,
-		LinesPerImage:     linesRatio,
-		CoverURL:          coverURL,
-		AnimationURL:      localAnimURL,
-		ImageURLs:         imageURLs,
-		Source:            sourceUsed,
+		Status:                  "imported",
+		Version:                 verStr,
+		ImportedStoryID:         manifest.StoryID,
+		ImportedVersionID:       manifest.VersionID,
+		VersionNumber:           manifest.VersionNumber,
+		Title:                   manifest.Title,
+		Theme:                   manifest.Theme,
+		Description:             manifest.Description,
+		RawText:                 strings.Join(rawSentences, "\n"),
+		Sentences:               rawSentences,
+		SentenceCount:           len(manifest.Sentences),
+		ImageCount:              imgCount,
+		LinesPerImage:           linesRatio,
+		CoverURL:                coverURL,
+		AnimationURL:            localAnimURL,
+		AnimationDownloadStatus: animationDownloadStatus,
+		AnimationDownloadError:  animationDownloadError,
+		ImageURLs:               imageURLs,
+		Source:                  sourceUsed,
 	}, nil
 }
 
