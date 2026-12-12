@@ -20,6 +20,13 @@ test('converts YouTube embed links and preserves start/end segment parameters', 
   );
 });
 
+test('supports YouTube Music links while preserving requested clip boundaries', () => {
+  assert.equal(
+    rewardAnimation.getYouTubeEmbedUrl(`https://music.youtube.com/watch?v=${videoId}&start=212&end=327`),
+    expectedSegment
+  );
+});
+
 test('preserves the Boom Town Gist segment from story animation URL through iframe URL', () => {
   const gistUrl = 'https://www.youtube.com/embed/osUZ6MMekGM?start=236&end=947';
   const animation = rewardAnimation.buildStoryRewardAnimation({
