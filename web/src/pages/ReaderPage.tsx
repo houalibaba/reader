@@ -362,6 +362,13 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       lifecycleExitFlushedRef.current = true;
       await flushCurrentSentenceView(sentenceIndex, 'completed', 'finished', true);
 
+      let latestStory = story;
+      try {
+        latestStory = await apiClient.getStoryVersion(story.story_id, story.version_id);
+      } catch {
+        // If the network is unavailable, keep the version loaded when reading began.
+      }
+
       // 1 对 1 防刷校验：仅当本篇故事配置了专属动画时才触发解锁
       const pageCharCounts: Record<number, number> = {};
       story.sentences.forEach((s, idx) => {
@@ -371,14 +378,34 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
         childId: session.child_id,
         storyId: story.story_id,
         storyTitle: story.title,
-        animationUrl: resolveStoryAnimationUrl(story),
-        posterUrl: story.cover_url,
+        animationUrl: resolveStoryAnimationUrl(latestStory),
+        posterUrl: latestStory.cover_url,
         totalSentences: story.sentences.length,
         pageActiveMs: pageActiveMsRef.current,
         pageCharCounts,
         interactionCount: interactionCountRef.current
       });
-      setUnlockOutcome(outcome);
+      if (!resolveStoryAnimationUrl(latestStory) && ['queued', 'running'].includes(latestStory.animation_download_status || '')) {
+        setUnlockOutcome({
+          qualified: false,
+          newlyUnlocked: false,
+          alreadyUnlocked: false,
+          reason: 'download_pending',
+          message: '专属动画还在后台下载中，暂时不能播放。',
+          animation: null
+        });
+      } else if (!resolveStoryAnimationUrl(latestStory) && latestStory.animation_download_status === 'failed') {
+        setUnlockOutcome({
+          qualified: false,
+          newlyUnlocked: false,
+          alreadyUnlocked: false,
+          reason: 'download_failed',
+          message: '专属动画下载遇到问题，暂时不能播放。',
+          animation: null
+        });
+      } else {
+        setUnlockOutcome(outcome);
+      }
       setIsFinishedCelebration(true);
     }
   };

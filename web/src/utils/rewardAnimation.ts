@@ -27,7 +27,7 @@ export interface ReadingUnlockOutcome {
   qualified: boolean;
   newlyUnlocked: boolean;
   alreadyUnlocked: boolean;
-  reason: 'no_animation' | 'too_fast' | 'low_interaction' | 'already_unlocked' | 'ok';
+  reason: 'no_animation' | 'too_fast' | 'low_interaction' | 'already_unlocked' | 'ok' | 'download_pending' | 'download_failed';
   message: string;
   animation: StoryRewardAnimation | null;
 }

@@ -91,6 +91,7 @@ func main() {
 	go jobRunner.Start(ctx)
 
 	srv := api.NewServer(cfg, conn, webFS)
+	srv.StartStoryAnimationDownloadWorker(ctx)
 	handler := srv.Routes()
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
