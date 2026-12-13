@@ -74,6 +74,37 @@ func parseStoryAnimationClip(rawURL string) (*storyAnimationClip, error) {
 	return &storyAnimationClip{Start: start, End: end, Duration: duration}, nil
 }
 
+// storyAnimationUntrimmedSourceURL removes Reader's clip boundaries before the
+// source is fetched. Some hosts, including Archive.org, apply start/end on the
+// server, which would otherwise make FFmpeg seek into an already-trimmed file.
+func storyAnimationUntrimmedSourceURL(rawURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("invalid animation URL: %w", err)
+	}
+	if parsed.RawQuery == "" {
+		return parsed.String(), nil
+	}
+
+	kept := make([]string, 0)
+	for _, part := range strings.Split(parsed.RawQuery, "&") {
+		rawKey := strings.SplitN(part, "=", 2)[0]
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return "", fmt.Errorf("invalid animation URL query: %w", err)
+		}
+		if key == "start" || key == "end" {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	parsed.RawQuery = strings.Join(kept, "&")
+	if len(kept) == 0 {
+		parsed.ForceQuery = false
+	}
+	return parsed.String(), nil
+}
+
 func (s *Server) enqueueStoryAnimationDownload(ctx context.Context, storyID, rawURL string) (string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -423,14 +454,18 @@ type storyAnimationRangeProxy struct {
 }
 
 func (s *Server) newStoryAnimationRangeProxy(ctx context.Context, rawURL string) (*httptest.Server, error) {
-	if _, err := validatePublicRemoteImageURL(rawURL, s.allowLoopbackImageFetch); err != nil {
+	sourceURL, err := storyAnimationUntrimmedSourceURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := validatePublicRemoteImageURL(sourceURL, s.allowLoopbackImageFetch); err != nil {
 		return nil, err
 	}
 	client := s.newSSRFProtectedImageClient()
 	client.Timeout = 0 // FFmpeg controls the request lifetime through the proxy request context.
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	probeReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
+	probeReq, err := http.NewRequestWithContext(probeCtx, http.MethodGet, sourceURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +493,7 @@ func (s *Server) newStoryAnimationRangeProxy(ctx context.Context, rawURL string)
 	if maxBytes < 1024*1024 {
 		return nil, errors.New("remote MP4 is too small for a safe time-clipped download")
 	}
-	proxy := &storyAnimationRangeProxy{client: client, sourceURL: rawURL, totalSize: totalSize, maxBytes: maxBytes}
+	proxy := &storyAnimationRangeProxy{client: client, sourceURL: sourceURL, totalSize: totalSize, maxBytes: maxBytes}
 	return httptest.NewServer(http.HandlerFunc(proxy.serveHTTP)), nil
 }
 

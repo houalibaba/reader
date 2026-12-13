@@ -25,7 +25,7 @@ import (
 )
 
 // CurrentVersion is overridden at build time via -ldflags.
-var CurrentVersion = "v0.3.32"
+var CurrentVersion = "v0.3.33"
 
 var localHealthClient = &http.Client{
 	Timeout:   2 * time.Second,
