@@ -136,7 +136,6 @@ func TestStoryAnimationRangeProxyBoundsOpenEndedRequests(t *testing.T) {
 			http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(sourceData)))
 		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
@@ -168,6 +167,9 @@ func TestStoryAnimationRangeProxyBoundsOpenEndedRequests(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusPartialContent {
 		t.Fatalf("expected HTTP 206, got %d: %s", resp.StatusCode, string(body))
+	}
+	if got := resp.Header.Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("proxy should advertise its verified byte-range support, got Accept-Ranges=%q", got)
 	}
 	start, end, total, err := parseStoryAnimationContentRange(resp.Header.Get("Content-Range"))
 	if err != nil {
@@ -249,7 +251,7 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 	fixturePath := filepath.Join(fixtureDir, "source.mp4")
 	encode := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25", "-t", "45", "-an",
-		"-c:v", "mpeg4", "-q:v", "9", "-g", "25", "-movflags", "+faststart", "-f", "mp4", fixturePath)
+		"-c:v", "mpeg4", "-q:v", "9", "-g", "25", "-f", "mp4", fixturePath)
 	if output, err := encode.CombinedOutput(); err != nil {
 		t.Fatalf("create MP4 fixture: %v: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -260,7 +262,7 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 	if len(sourceBytes) <= 5*1024*1024 {
 		t.Fatalf("MP4 fixture is too small to exercise bounded range reads: %d bytes", len(sourceBytes))
 	}
-	const clipStart, clipEnd = 2, 5
+	const clipStart, clipEnd = 30, 35
 	archiveClipPath := filepath.Join(fixtureDir, "archive-server-clipped.mp4")
 	archiveClip := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
 		"-ss", strconv.Itoa(clipStart), "-i", fixturePath, "-t", strconv.Itoa(clipEnd-clipStart), "-an",
@@ -275,6 +277,7 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 	var transferMu sync.Mutex
 	var transferred int64
 	var seenQueries []string
+	var seenRanges []string
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		objectBytes := sourceBytes
 		if r.URL.Query().Has("start") || r.URL.Query().Has("end") {
@@ -282,8 +285,8 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 		}
 		transferMu.Lock()
 		seenQueries = append(seenQueries, r.URL.RawQuery)
+		seenRanges = append(seenRanges, r.Header.Get("Range"))
 		transferMu.Unlock()
-		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Content-Type", "video/mp4")
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", strconv.Itoa(len(objectBytes)))
@@ -363,21 +366,144 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 		t.Fatalf("downloaded clip (%d frames) does not contain the complete requested source segment (%d frames) within two GOP-boundary frames", len(gotFrames), len(wantFrames))
 	}
 	transferMu.Lock()
-	if transferred <= 0 || transferred >= int64(len(sourceBytes)) {
+	if transferred != int64(len(archiveClipBytes)+2) || transferred >= int64(len(sourceBytes)) {
 		transferMu.Unlock()
-		t.Fatalf("expected a partial-source transfer, received %d of %d bytes", transferred, len(sourceBytes))
+		t.Fatalf("expected two 1-byte probes plus the complete clipped object, received %d bytes (clip=%d full=%d)", transferred, len(archiveClipBytes), len(sourceBytes))
 	}
-	if len(seenQueries) < 2 {
+	if len(seenQueries) < 3 || len(seenRanges) != len(seenQueries) || seenRanges[0] != "bytes=0-0" || seenRanges[1] != "bytes=0-0" {
 		transferMu.Unlock()
-		t.Fatalf("expected a range probe and media requests, saw queries %v", seenQueries)
+		t.Fatalf("expected clip and untrimmed one-byte probes followed by clipped-object ranges, saw ranges=%v queries=%v", seenRanges, seenQueries)
 	}
-	for _, query := range seenQueries {
-		if query != "" {
+	var downloadedRangeBytes int64
+	for i, value := range seenRanges[2:] {
+		start, end, hasEnd, rangeErr := parseStoryAnimationByteRange(value)
+		if rangeErr != nil || !hasEnd || start != downloadedRangeBytes || end-start+1 > storyAnimationMaxRangeBytes {
 			transferMu.Unlock()
-			t.Fatalf("clip parameters were sent to the source server, which would pre-trim it: query=%q", query)
+			t.Fatalf("range %q is not a contiguous bounded download at request %d", value, i+1)
+		}
+		downloadedRangeBytes += end - start + 1
+	}
+	if downloadedRangeBytes != int64(len(archiveClipBytes)) {
+		transferMu.Unlock()
+		t.Fatalf("downloaded ranges cover %d bytes, want clipped object size %d", downloadedRangeBytes, len(archiveClipBytes))
+	}
+	untrimmedProbeCount := 0
+	for i, query := range seenQueries {
+		if query == "" && i == 1 {
+			untrimmedProbeCount++
+			continue
+		}
+		if query != fmt.Sprintf("start=%d&end=%d", clipStart, clipEnd) {
+			transferMu.Unlock()
+			t.Fatalf("server-side clip query was not preserved: got %q", query)
 		}
 	}
+	if untrimmedProbeCount != 1 {
+		transferMu.Unlock()
+		t.Fatalf("expected exactly one untrimmed one-byte size probe, saw queries %v", seenQueries)
+	}
 	transferMu.Unlock()
+}
+
+func TestDownloadRangeSourceFallsBackForUntrimmedSource(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	ffprobePath, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe is not installed")
+	}
+
+	fixtureDir := t.TempDir()
+	sourcePath := filepath.Join(fixtureDir, "full-source.mp4")
+	encode := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25", "-t", "45", "-an",
+		"-c:v", "mpeg4", "-q:v", "9", "-g", "25", "-movflags", "+faststart", sourcePath)
+	if output, err := encode.CombinedOutput(); err != nil {
+		t.Fatalf("create untrimmed MP4 fixture: %v: %s", err, strings.TrimSpace(string(output)))
+	}
+	sourceBytes, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read untrimmed MP4 fixture: %v", err)
+	}
+	if len(sourceBytes) <= 5*1024*1024 {
+		t.Fatalf("full-source fixture is too small to exercise the guarded range proxy: %d bytes", len(sourceBytes))
+	}
+
+	var transferMu sync.Mutex
+	var transferred int64
+	var seenQueries []string
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transferMu.Lock()
+		seenQueries = append(seenQueries, r.URL.RawQuery)
+		transferMu.Unlock()
+		start, end, hasEnd, rangeErr := parseStoryAnimationByteRange(r.Header.Get("Range"))
+		if rangeErr != nil || !hasEnd || start >= int64(len(sourceBytes)) {
+			http.Error(w, "valid range required", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= int64(len(sourceBytes)) {
+			end = int64(len(sourceBytes)) - 1
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(sourceBytes)))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(sourceBytes[start : end+1])
+		transferMu.Lock()
+		transferred += end - start + 1
+		transferMu.Unlock()
+	}))
+	defer source.Close()
+
+	srv := newTestServer(t, "1234")
+	if err := os.WriteFile(filepath.Join(srv.cfg.DataDir, config.MountMarkerFile), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("create external-disk marker: %v", err)
+	}
+	srv.allowLoopbackImageFetch = true
+	rawURL := source.URL + "/video.mp4?start=30&end=35"
+	clip, err := parseStoryAnimationClip(rawURL)
+	if err != nil {
+		t.Fatalf("parse clip: %v", err)
+	}
+	clipCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mediaURL, targetName, targetPath, err := srv.downloadClippedStoryAnimation(clipCtx, "story_animation_untrimmed", rawURL, *clip)
+	if err != nil {
+		t.Fatalf("download and locally clip untrimmed source: %v", err)
+	}
+	if !strings.HasPrefix(mediaURL, "/media/stories/story_animation_untrimmed/") || filepath.Base(targetPath) != targetName {
+		t.Fatalf("unexpected published clip: url=%q name=%q path=%q", mediaURL, targetName, targetPath)
+	}
+	probe := exec.Command(ffprobePath, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", targetPath)
+	probeOutput, err := probe.Output()
+	if err != nil {
+		t.Fatalf("probe locally clipped MP4: %v", err)
+	}
+	duration, err := strconv.ParseFloat(strings.TrimSpace(string(probeOutput)), 64)
+	if err != nil || math.Abs(duration-5) > 0.25 {
+		t.Fatalf("unexpected locally clipped duration %.3f (probe error: %v)", duration, err)
+	}
+	transferMu.Lock()
+	defer transferMu.Unlock()
+	if transferred >= int64(len(sourceBytes)) {
+		t.Fatalf("guarded proxy downloaded too much of the full source: %d of %d bytes", transferred, len(sourceBytes))
+	}
+	var sawClipProbe, sawUntrimmedProbe bool
+	for _, query := range seenQueries {
+		switch query {
+		case "start=30&end=35":
+			sawClipProbe = true
+		case "":
+			sawUntrimmedProbe = true
+		default:
+			t.Fatalf("unexpected query sent to range source: %q", query)
+		}
+	}
+	if !sawClipProbe || !sawUntrimmedProbe {
+		t.Fatalf("expected clip and untrimmed range probes, saw queries %v", seenQueries)
+	}
 }
 
 func storyAnimationDecodedFrameMD5s(t *testing.T, ffmpegPath, videoPath string) []string {

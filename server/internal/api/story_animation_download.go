@@ -326,6 +326,9 @@ func (s *Server) downloadClippedStoryAnimation(ctx context.Context, storyID, raw
 	if err := os.MkdirAll(storyDir, 0o755); err != nil {
 		return "", "", "", fmt.Errorf("create story media directory: %w", err)
 	}
+	if mediaURL, targetName, targetPath, handled, rangeErr := s.tryDownloadClippedStoryAnimationByRanges(ctx, storyID, rawURL, clip, ffmpegPath, ffprobePath, storyDir); handled {
+		return mediaURL, targetName, targetPath, rangeErr
+	}
 
 	proxy, err := s.newStoryAnimationRangeProxy(ctx, rawURL)
 	if err != nil {
@@ -667,11 +670,12 @@ func (p *storyAnimationRangeProxy) serveHTTP(w http.ResponseWriter, r *http.Requ
 			w.Header().Set(key, value)
 		}
 	}
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.WriteHeader(remote.StatusCode)
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.CopyN(w, remote.Body, remote.ContentLength); err != nil && r.Context().Err() == nil {
-		log.Printf("[story-animation] proxy stream ended early: %v", err)
+	if _, copyErr := io.CopyN(w, remote.Body, remote.ContentLength); copyErr != nil && r.Context().Err() == nil {
+		log.Printf("[story-animation] proxy stream ended early: %v", copyErr)
 	}
 }
