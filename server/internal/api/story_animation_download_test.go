@@ -50,6 +50,18 @@ func TestParseStoryAnimationClip(t *testing.T) {
 	}
 }
 
+func TestStoryAnimationUntrimmedSourceURLRemovesClipParameters(t *testing.T) {
+	rawURL := "https://archive.org/download/story.mp4?token=a%2Fb&end=4315&start=3780&download=1"
+	want := "https://archive.org/download/story.mp4?token=a%2Fb&download=1"
+	got, err := storyAnimationUntrimmedSourceURL(rawURL)
+	if err != nil {
+		t.Fatalf("build untrimmed source URL: %v", err)
+	}
+	if got != want {
+		t.Fatalf("unexpected untrimmed source URL: got %q, want %q", got, want)
+	}
+}
+
 func TestStoryAnimationToolPathsRequireFFmpegAndFFprobe(t *testing.T) {
 	rawURL := "https://archive.org/download/story.mp4?start=1&end=3"
 	toolDir := t.TempDir()
@@ -108,9 +120,11 @@ func TestStoryAnimationRangeProxyBoundsOpenEndedRequests(t *testing.T) {
 	const totalSize = 2 * 1024 * 1024
 	sourceData := bytes.Repeat([]byte("x"), totalSize)
 	var seenRanges []string
+	var seenQueries []string
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		seenRanges = append(seenRanges, rangeHeader)
+		seenQueries = append(seenQueries, r.URL.RawQuery)
 		if !strings.HasPrefix(rangeHeader, "bytes=") {
 			http.Error(w, "Range required", http.StatusBadRequest)
 			return
@@ -164,6 +178,9 @@ func TestStoryAnimationRangeProxyBoundsOpenEndedRequests(t *testing.T) {
 	}
 	if len(seenRanges) != 2 || seenRanges[0] != "bytes=0-0" {
 		t.Fatalf("expected a 1-byte probe and one bounded request, saw %v", seenRanges)
+	}
+	if len(seenQueries) != 2 || seenQueries[0] != "" || seenQueries[1] != "" {
+		t.Fatalf("clip parameters must not reach the source server, saw queries %v", seenQueries)
 	}
 	if seenRanges[1] == "bytes=0-" || strings.HasSuffix(seenRanges[1], "-"+strconv.Itoa(totalSize-1)) {
 		t.Fatalf("proxy forwarded an open-ended or whole-source request: %q", seenRanges[1])
@@ -228,10 +245,11 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 		t.Skip("ffprobe is not installed")
 	}
 
-	fixturePath := filepath.Join(t.TempDir(), "source.mp4")
+	fixtureDir := t.TempDir()
+	fixturePath := filepath.Join(fixtureDir, "source.mp4")
 	encode := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25", "-t", "45", "-an",
-		"-c:v", "mpeg4", "-q:v", "1", "-movflags", "+faststart", "-f", "mp4", fixturePath)
+		"-c:v", "mpeg4", "-q:v", "9", "-g", "25", "-movflags", "+faststart", "-f", "mp4", fixturePath)
 	if output, err := encode.CombinedOutput(); err != nil {
 		t.Fatalf("create MP4 fixture: %v: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -242,30 +260,49 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 	if len(sourceBytes) <= 5*1024*1024 {
 		t.Fatalf("MP4 fixture is too small to exercise bounded range reads: %d bytes", len(sourceBytes))
 	}
-
+	const clipStart, clipEnd = 2, 5
+	archiveClipPath := filepath.Join(fixtureDir, "archive-server-clipped.mp4")
+	archiveClip := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
+		"-ss", strconv.Itoa(clipStart), "-i", fixturePath, "-t", strconv.Itoa(clipEnd-clipStart), "-an",
+		"-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4", archiveClipPath)
+	if output, err := archiveClip.CombinedOutput(); err != nil {
+		t.Fatalf("create Archive.org-style server-side clip: %v: %s", err, strings.TrimSpace(string(output)))
+	}
+	archiveClipBytes, err := os.ReadFile(archiveClipPath)
+	if err != nil {
+		t.Fatalf("read Archive.org-style server-side clip: %v", err)
+	}
 	var transferMu sync.Mutex
 	var transferred int64
+	var seenQueries []string
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		objectBytes := sourceBytes
+		if r.URL.Query().Has("start") || r.URL.Query().Has("end") {
+			objectBytes = archiveClipBytes
+		}
+		transferMu.Lock()
+		seenQueries = append(seenQueries, r.URL.RawQuery)
+		transferMu.Unlock()
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Content-Type", "video/mp4")
 		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", strconv.Itoa(len(sourceBytes)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(objectBytes)))
 			return
 		}
 		start, requestedEnd, hasEnd, rangeErr := parseStoryAnimationByteRange(r.Header.Get("Range"))
-		if rangeErr != nil || start >= int64(len(sourceBytes)) {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(sourceBytes)))
+		if rangeErr != nil || start >= int64(len(objectBytes)) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(objectBytes)))
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-		end := int64(len(sourceBytes)) - 1
+		end := int64(len(objectBytes)) - 1
 		if hasEnd && requestedEnd < end {
 			end = requestedEnd
 		}
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(sourceBytes)))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(objectBytes)))
 		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(sourceBytes[start : end+1])
+		_, _ = w.Write(objectBytes[start : end+1])
 		transferMu.Lock()
 		transferred += end - start + 1
 		transferMu.Unlock()
@@ -277,7 +314,7 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 		t.Fatalf("create external-disk marker: %v", err)
 	}
 	srv.allowLoopbackImageFetch = true
-	rawURL := source.URL + "/source.mp4?start=2&end=5"
+	rawURL := fmt.Sprintf("%s/source.mp4?start=%d&end=%d", source.URL, clipStart, clipEnd)
 	clip, err := parseStoryAnimationClip(rawURL)
 	if err != nil {
 		t.Fatalf("parse clip: %v", err)
@@ -301,12 +338,63 @@ func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 		t.Fatalf("probe published clip: %v", err)
 	}
 	duration, err := strconv.ParseFloat(strings.TrimSpace(string(probeOutput)), 64)
-	if err != nil || math.Abs(duration-3) > 0.25 {
+	if err != nil || math.Abs(duration-float64(clipEnd-clipStart)) > 0.25 {
 		t.Fatalf("unexpected clipped duration %.3f (probe error: %v)", duration, err)
 	}
+	wantFrames := storyAnimationDecodedFrameMD5s(t, ffmpegPath, archiveClipPath)
+	gotFrames := storyAnimationDecodedFrameMD5s(t, ffmpegPath, targetPath)
+	framesMatch := false
+	if len(gotFrames) >= len(wantFrames) && len(gotFrames)-len(wantFrames) <= 2 {
+		for offset := 0; offset <= len(gotFrames)-len(wantFrames) && offset <= 2; offset++ {
+			match := true
+			for i := range wantFrames {
+				if gotFrames[offset+i] != wantFrames[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				framesMatch = true
+				break
+			}
+		}
+	}
+	if !framesMatch {
+		t.Fatalf("downloaded clip (%d frames) does not contain the complete requested source segment (%d frames) within two GOP-boundary frames", len(gotFrames), len(wantFrames))
+	}
 	transferMu.Lock()
-	defer transferMu.Unlock()
 	if transferred <= 0 || transferred >= int64(len(sourceBytes)) {
+		transferMu.Unlock()
 		t.Fatalf("expected a partial-source transfer, received %d of %d bytes", transferred, len(sourceBytes))
 	}
+	if len(seenQueries) < 2 {
+		transferMu.Unlock()
+		t.Fatalf("expected a range probe and media requests, saw queries %v", seenQueries)
+	}
+	for _, query := range seenQueries {
+		if query != "" {
+			transferMu.Unlock()
+			t.Fatalf("clip parameters were sent to the source server, which would pre-trim it: query=%q", query)
+		}
+	}
+	transferMu.Unlock()
+}
+
+func storyAnimationDecodedFrameMD5s(t *testing.T, ffmpegPath, videoPath string) []string {
+	t.Helper()
+	cmd := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-i", videoPath, "-map", "0:v:0", "-f", "framemd5", "-")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("decode video frame hashes for %s: %v", videoPath, err)
+	}
+	var hashes []string
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		hashes = append(hashes, strings.TrimSpace(fields[len(fields)-1]))
+	}
+	return hashes
 }
