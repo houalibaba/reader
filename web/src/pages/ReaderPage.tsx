@@ -18,6 +18,7 @@ import {
 } from '../utils/rewardAnimation';
 import { englishWordsFromTokens } from '../utils/sentenceWords';
 import { characterSpeechRequest } from '../utils/pronunciation';
+import { useStoryAnimationViewRecorder } from '../utils/storyAnimationPlayback';
 
 interface ReaderPageProps {
   session: ReadingSession;
@@ -50,6 +51,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   // 本篇故事 1 对 1 专属动画解锁状态（无专属动画时静默跳过）
   const [unlockOutcome, setUnlockOutcome] = useState<ReadingUnlockOutcome | null>(null);
   const [playingRewardAnim, setPlayingRewardAnim] = useState<StoryRewardAnimation | null>(null);
+  const playbackRecorder = useStoryAnimationViewRecorder(session.child_id);
 
   // 当前读者的复习字与新字集合（用于阅读页底色标记）
   const [reviewCharSet, setReviewCharSet] = useState<Set<string>>(() => new Set());
@@ -80,6 +82,16 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   const rewardYoutubeEmbedUrl = playingRewardAnim
     ? getYouTubeEmbedUrl(playingRewardAnim.url, window.location.origin)
     : null;
+
+  const openRewardAnimation = (animation: StoryRewardAnimation) => {
+    playbackRecorder.start(animation.storyId, animation.media_type === 'image' ? 'image' : getYouTubeEmbedUrl(animation.url, window.location.origin) ? 'youtube' : 'video');
+    setPlayingRewardAnim(animation);
+  };
+
+  const closeRewardAnimation = () => {
+    playbackRecorder.finish();
+    setPlayingRewardAnim(null);
+  };
 
   useEffect(() => {
     setLocalPinyinHint(showPinyinHint);
@@ -684,7 +696,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
                   <button
                     type="button"
                     class="btn-reward-play"
-                    onClick={() => setPlayingRewardAnim(unlockOutcome.animation)}
+                    onClick={() => openRewardAnimation(unlockOutcome.animation!)}
                   >
                     🎬 {unlockOutcome.newlyUnlocked ? '播放本篇专属动画' : '重温本篇专属动画'}
                   </button>
@@ -729,7 +741,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       <dialog
         ref={rewardDialogRef}
         class="reward-player-dialog"
-        onCancel={() => setPlayingRewardAnim(null)}
+        onCancel={closeRewardAnimation}
       >
         {playingRewardAnim && (
           <div class="reward-player-sheet">
@@ -738,7 +750,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
               <button
                 type="button"
                 class="reader-icon-btn"
-                onClick={() => setPlayingRewardAnim(null)}
+                onClick={closeRewardAnimation}
                 aria-label="关闭动画播放"
               >
                 ✕
@@ -750,13 +762,15 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
                 src={playingRewardAnim.url}
                 alt={playingRewardAnim.title}
                 class="reward-player-media"
-                onError={() => setPlayingRewardAnim(null)}
+                onError={closeRewardAnimation}
               />
             ) : rewardYoutubeEmbedUrl ? (
               <YouTubeSegmentPlayer
                 title={playingRewardAnim.title}
                 src={rewardYoutubeEmbedUrl}
                 className="reward-player-media reward-player-embed"
+                onPlaybackStateChange={playbackRecorder.setPlaying}
+                onPlaybackEnded={playbackRecorder.markCompleted}
               />
             ) : (
               <video
@@ -766,7 +780,10 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
                 controls
                 autoPlay
                 playsInline
-                onError={() => setPlayingRewardAnim(null)}
+                onPlay={() => playbackRecorder.setPlaying(true)}
+                onPause={() => playbackRecorder.setPlaying(false)}
+                onEnded={playbackRecorder.markCompleted}
+                onError={closeRewardAnimation}
               />
             )}
 
@@ -774,7 +791,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
               type="button"
               class="btn-page-next"
               style={{ width: '100%' }}
-              onClick={() => setPlayingRewardAnim(null)}
+              onClick={closeRewardAnimation}
             >
               看完啦，返回
             </button>

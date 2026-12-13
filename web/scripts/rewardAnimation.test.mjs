@@ -66,9 +66,27 @@ test('keeps non-YouTube videos and image animations on their existing media path
 });
 
 test('bookshelf animation playback routes YouTube stories through the segment player', () => {
-  assert.match(mainSource, /setPlayingStoryAnim\(storyAnim\)/);
+  assert.match(mainSource, /openStoryAnimation\(storyAnim\)/);
   assert.match(mainSource, /resolveStoryRewardPlayback\(playingStoryAnim,\s*window\.location\.origin\)/);
   assert.match(mainSource, /<YouTubeSegmentPlayer[\s\S]*?src=\{playingStoryAnimPlayback\.src\}/);
+  assert.match(mainSource, /onPlaybackStateChange=\{playbackRecorder\.setPlaying\}/);
+});
+
+test('previously completed stories keep their animation replay button available', () => {
+  assert.match(mainSource, /unlockedStoryIds\.has\(st\.id\)\s*\|\|\s*st\.has_completed/);
+});
+
+test('Minecraft avatar palette includes Ender Dragon and Wither Storm and has no emoji fallback', () => {
+  assert.match(mainSource, /minecraft-ender-dragon/);
+  assert.match(mainSource, /minecraft-wither-storm/);
+  assert.match(mainSource, /return PROFILE_AVATARS\.some\([\s\S]*?\? normalized : 'minecraft-jesse'/);
+  assert.doesNotMatch(mainSource, /输入表情 \/ 自定义头像标识/);
+});
+
+test('animation playback recorder submits actual watched seconds and completion status', async () => {
+  const playbackSource = await readFile(new URL('../src/utils/storyAnimationPlayback.ts', import.meta.url), 'utf8');
+  assert.match(playbackSource, /watched_seconds: watchedSeconds/);
+  assert.match(playbackSource, /completed: active\.completed/);
 });
 
 test('adds the current site origin so the IFrame API can control the player safely', () => {

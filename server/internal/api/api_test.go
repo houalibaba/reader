@@ -947,6 +947,55 @@ func TestGistPromptSyncSkipsAccompaniedAndShortEffectiveSessions(t *testing.T) {
 	}
 }
 
+func TestChildAnimationViewsStoreDetailedPlaybackHistory(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_animation_history")
+	if _, err := srv.db.Exec(`UPDATE stories SET animation_url = 'https://cdn.example/animation.mp4' WHERE id = 'story_animation_history'`); err != nil {
+		t.Fatalf("set story animation: %v", err)
+	}
+	handler := srv.Routes()
+	startedAt := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	body := `{"story_id":"story_animation_history","media_type":"video","started_at":"` + startedAt + `","watched_seconds":42,"completed":true}`
+	post := httptest.NewRequest(http.MethodPost, "/api/v1/children/child_default_liuliu/animation-views", strings.NewReader(body))
+	post.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, post)
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", postRec.Code, postRec.Body.String())
+	}
+
+	get := httptest.NewRequest(http.MethodGet, "/api/v1/children/child_default_liuliu/animation-views", nil)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, get)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	var response struct {
+		Views []struct {
+			StoryID        string `json:"story_id"`
+			StoryTitle     string `json:"story_title"`
+			MediaType      string `json:"media_type"`
+			StartedAt      string `json:"started_at"`
+			EndedAt        string `json:"ended_at"`
+			WatchedSeconds int    `json:"watched_seconds"`
+			Completed      bool   `json:"completed"`
+		} `json:"views"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode animation views: %v; body=%s", err, getRec.Body.String())
+	}
+	if len(response.Views) != 1 {
+		t.Fatalf("expected one animation view, got %d: %s", len(response.Views), getRec.Body.String())
+	}
+	view := response.Views[0]
+	if view.StoryID != "story_animation_history" || view.StoryTitle != "测试故事" || view.MediaType != "video" || view.WatchedSeconds != 42 || !view.Completed {
+		t.Fatalf("unexpected detailed animation view: %+v", view)
+	}
+	if view.StartedAt == "" || view.EndedAt == "" {
+		t.Fatalf("expected start and end timestamps in view: %+v", view)
+	}
+}
+
 func TestVocabularyEndpointReturnsLastSeenAndPostHelpUnhelped(t *testing.T) {
 	srv := newTestServer(t, "1234")
 	handler := srv.Routes()
@@ -1001,6 +1050,60 @@ func TestVocabularyEndpointReturnsLastSeenAndPostHelpUnhelped(t *testing.T) {
 	}
 	if storiesResp.Stories[0].ReviewCharCount != 1 {
 		t.Fatalf("expected English token to be excluded from review-character count, got %d", storiesResp.Stories[0].ReviewCharCount)
+	}
+}
+
+func TestStoryListMarksPreviouslyCompletedStoriesAcrossVersions(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	handler := srv.Routes()
+
+	seedTestStory(t, srv, "story_history_completed")
+	seedTestStory(t, srv, "story_history_in_progress")
+	for _, version := range []struct {
+		id        string
+		storyID   string
+		versionNo int
+	}{{"history_completed_v1", "story_history_completed", 1}, {"history_completed_v2", "story_history_completed", 2}, {"history_progress_v1", "story_history_in_progress", 1}} {
+		if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES (?, ?, ?, '测试。', ?, 'published')`, version.id, version.storyID, version.versionNo, "chk_"+version.id); err != nil {
+			t.Fatalf("seed version %s: %v", version.id, err)
+		}
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status) VALUES ('history_completed_session', 'child_default_liuliu', 'history_completed_v1', 'solo', 'completed')`); err != nil {
+		t.Fatalf("seed completed session: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status) VALUES ('history_active_session', 'child_default_liuliu', 'history_progress_v1', 'solo', 'active')`); err != nil {
+		t.Fatalf("seed active session: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stories?child_id=child_default_liuliu", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Stories []struct {
+			ID           string `json:"id"`
+			HasCompleted bool   `json:"has_completed"`
+		} `json:"stories"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode story list: %v; body=%s", err, rec.Body.String())
+	}
+	completed, inProgress := false, false
+	for _, story := range response.Stories {
+		switch story.ID {
+		case "story_history_completed":
+			completed = story.HasCompleted
+		case "story_history_in_progress":
+			inProgress = story.HasCompleted
+		}
+	}
+	if !completed {
+		t.Fatal("expected a completed older version to unlock the current story")
+	}
+	if inProgress {
+		t.Fatal("an active, unfinished session must not unlock the story")
 	}
 }
 
@@ -1098,7 +1201,7 @@ func TestPatchChildProfilePreservesReadingAndRecognitionHistory(t *testing.T) {
 	}
 
 	handler := srv.Routes()
-	req := httptest.NewRequest(http.MethodPatch, "/api/v1/children/child_default_liuliu", strings.NewReader(`{"name":"侯郡博","avatar":"minecraft-jesse"}`))
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/children/child_default_liuliu", strings.NewReader(`{"name":"侯郡博","avatar":"minecraft-wither-storm"}`))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1114,7 +1217,7 @@ func TestPatchChildProfilePreservesReadingAndRecognitionHistory(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &profile); err != nil {
 		t.Fatalf("decode profile response: %v", err)
 	}
-	if profile.ID != "child_default_liuliu" || profile.Name != "侯郡博" || profile.Avatar != "minecraft-jesse" {
+	if profile.ID != "child_default_liuliu" || profile.Name != "侯郡博" || profile.Avatar != "minecraft-wither-storm" {
 		t.Fatalf("unexpected updated profile: %+v", profile)
 	}
 	if profile.LearningStage != "学龄前/一年级" {
@@ -1230,10 +1333,11 @@ func TestPatchChildProfileValidatesFieldsAndUnknownChild(t *testing.T) {
 		path string
 		body string
 		want int
-	}{
-		{path: "/api/v1/children/child_default_liuliu", body: `{"name":"  ","avatar":"minecraft-jesse"}`, want: http.StatusBadRequest},
-		{path: "/api/v1/children/missing-child", body: `{"name":"侯郡博","avatar":"minecraft-jesse"}`, want: http.StatusNotFound},
-	} {
+		}{
+			{path: "/api/v1/children/child_default_liuliu", body: `{"name":"  ","avatar":"minecraft-jesse"}`, want: http.StatusBadRequest},
+			{path: "/api/v1/children/child_default_liuliu", body: `{"name":"侯郡博","avatar":"custom-emoji"}`, want: http.StatusBadRequest},
+			{path: "/api/v1/children/missing-child", body: `{"name":"侯郡博","avatar":"minecraft-jesse"}`, want: http.StatusNotFound},
+		} {
 		req := httptest.NewRequest(http.MethodPatch, test.path, strings.NewReader(test.body))
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

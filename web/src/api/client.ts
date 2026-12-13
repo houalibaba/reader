@@ -16,12 +16,24 @@ export interface StorySummary {
   animation_download_status?: string;
   animation_download_error?: string;
   latest_version_id: string;
-  version_number: number;
-  sentence_count: number;
-  active_session_id?: string;
+	version_number: number;
+	sentence_count: number;
+	has_completed: boolean;
+	active_session_id?: string;
   resume_sentence_index: number;
   review_char_count: number;
   recommended_reason?: string;
+}
+
+export interface StoryAnimationView {
+  id: string;
+  story_id: string;
+  story_title: string;
+  media_type: 'video' | 'youtube' | 'image';
+  started_at: string;
+  ended_at: string;
+  watched_seconds: number;
+  completed: boolean;
 }
 
 export interface SentenceToken {
@@ -247,6 +259,28 @@ export const apiClient = {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     return data.stories || [];
+  },
+
+  async listStoryAnimationViews(childId: string): Promise<StoryAnimationView[]> {
+    const res = await fetch(`/api/v1/children/${encodeURIComponent(childId)}/animation-views`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return data.views || [];
+  },
+
+  async createStoryAnimationView(childId: string, payload: {
+    story_id: string;
+    media_type: StoryAnimationView['media_type'];
+    started_at: string;
+    watched_seconds: number;
+    completed: boolean;
+  }): Promise<void> {
+    const res = await fetch(`/api/v1/children/${encodeURIComponent(childId)}/animation-views`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
   },
 
   async getStoryVersion(storyId: string, versionId: string): Promise<StoryVersionDetail> {

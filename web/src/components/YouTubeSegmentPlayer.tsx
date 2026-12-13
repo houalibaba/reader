@@ -77,17 +77,23 @@ interface YouTubeSegmentPlayerProps {
   src: string;
   title: string;
   className: string;
+  onPlaybackStateChange?: (playing: boolean) => void;
+  onPlaybackEnded?: () => void;
 }
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function YouTubeSegmentPlayer({ src, title, className }: YouTubeSegmentPlayerProps) {
+export function YouTubeSegmentPlayer({ src, title, className, onPlaybackStateChange, onPlaybackEnded }: YouTubeSegmentPlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const segment = getYouTubeSegment(src);
   const diagnosticsEnabled = typeof window !== 'undefined' && isYouTubeDiagnosticsEnabled(window.location.search);
   const [diagnostics, setDiagnostics] = useState<YouTubeDiagnosticSnapshot>({ ...initialYouTubeDiagnostics });
+  const onPlaybackStateChangeRef = useRef(onPlaybackStateChange);
+  const onPlaybackEndedRef = useRef(onPlaybackEnded);
+  onPlaybackStateChangeRef.current = onPlaybackStateChange;
+  onPlaybackEndedRef.current = onPlaybackEnded;
 
   useEffect(() => {
     let disposed = false;
@@ -171,7 +177,7 @@ export function YouTubeSegmentPlayer({ src, title, className }: YouTubeSegmentPl
                   }));
                 }
 
-                stopPlayback = monitorYouTubeSegmentPlayback(event.target, segment);
+                stopPlayback = monitorYouTubeSegmentPlayback(event.target, segment, () => onPlaybackEndedRef.current?.());
                 if (diagnosticsEnabled) {
                   diagnosticsTimer = window.setInterval(() => {
                     let currentSeconds: number | null = null;
@@ -197,7 +203,10 @@ export function YouTubeSegmentPlayer({ src, title, className }: YouTubeSegmentPl
                 }));
               },
               onStateChange: (event) => {
-                if (disposed || !diagnosticsEnabled) return;
+                if (disposed) return;
+                onPlaybackStateChangeRef.current?.(event.data === 1);
+                if (event.data === 0) onPlaybackEndedRef.current?.();
+                if (!diagnosticsEnabled) return;
                 const playerState = labelYouTubePlayerState(event.data);
                 setDiagnostics((previous) => ({
                   ...previous,

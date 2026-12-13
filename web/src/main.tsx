@@ -11,6 +11,7 @@ import { GuardianPage } from './pages/GuardianPage';
 import { ReaderPage } from './pages/ReaderPage';
 import { YouTubeSegmentPlayer } from './components/YouTubeSegmentPlayer';
 import { eventQueue } from './queue/offlineQueue';
+import { useStoryAnimationViewRecorder } from './utils/storyAnimationPlayback';
 import {
   buildStoryRewardAnimation,
   resolveStoryRewardPlayback,
@@ -39,7 +40,9 @@ const PROFILE_AVATARS = [
   { value: 'minecraft-reuben', label: 'Reuben', kind: 'pig', skin: '#eea5a0' },
   { value: 'minecraft-creeper', label: '苦力怕', kind: 'creeper' },
   { value: 'minecraft-enderman', label: '末影人', kind: 'enderman' },
-  { value: 'minecraft-zombie', label: '僵尸', kind: 'zombie', skin: '#6fa66b', hair: '#405f51', shirt: '#426eab' }
+  { value: 'minecraft-zombie', label: '僵尸', kind: 'zombie', skin: '#6fa66b', hair: '#405f51', shirt: '#426eab' },
+  { value: 'minecraft-ender-dragon', label: '末影龙', kind: 'ender-dragon' },
+  { value: 'minecraft-wither-storm', label: '凋灵风暴', kind: 'wither-storm' }
 ];
 
 const LEGACY_AVATAR_MAP: Record<string, string> = {
@@ -52,15 +55,13 @@ const LEGACY_AVATAR_MAP: Record<string, string> = {
 };
 
 function normalizeAvatar(avatar: string): string {
-  return LEGACY_AVATAR_MAP[avatar] || avatar;
+  const normalized = LEGACY_AVATAR_MAP[avatar] || avatar;
+  return PROFILE_AVATARS.some((choice) => choice.value === normalized) ? normalized : 'minecraft-jesse';
 }
 
 function AvatarMark({ avatar, large = false }: { avatar: string; large?: boolean }) {
-  const character = PROFILE_AVATARS.find((choice) => choice.value === normalizeAvatar(avatar));
+  const character = PROFILE_AVATARS.find((choice) => choice.value === normalizeAvatar(avatar)) || PROFILE_AVATARS[0];
   const sizeClass = `profile-avatar-character ${large ? 'large' : ''}`;
-  if (!character) {
-    return <span class={`profile-avatar-emoji ${large ? 'large' : ''}`} aria-hidden="true">{avatar || 'minecraft-jesse'}</span>;
-  }
   if (character.kind === 'creeper') {
     return (
       <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label={character.label}>
@@ -87,6 +88,49 @@ function AvatarMark({ avatar, large = false }: { avatar: string; large?: boolean
         <rect x="17" y="12" width="5" height="2" fill="#d985ff" />
         <rect x="11" y="13" width="3" height="1" fill="#f0b0ff" />
         <rect x="18" y="13" width="3" height="1" fill="#f0b0ff" />
+      </svg>
+    );
+  }
+  if (character.kind === 'ender-dragon') {
+    return (
+      <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label="末影龙（Minecraft）">
+        <title>末影龙（Minecraft）</title>
+        <rect x="1" y="6" width="8" height="7" fill="#171323" />
+        <rect x="3" y="12" width="7" height="11" fill="#21192f" />
+        <rect x="23" y="5" width="8" height="8" fill="#171323" />
+        <rect x="22" y="12" width="7" height="11" fill="#21192f" />
+        <rect x="10" y="6" width="12" height="20" fill="#201a2d" />
+        <rect x="12" y="3" width="3" height="5" fill="#302340" />
+        <rect x="18" y="3" width="3" height="5" fill="#302340" />
+        <rect x="12" y="12" width="3" height="3" fill="#d24aff" />
+        <rect x="18" y="12" width="3" height="3" fill="#d24aff" />
+        <rect x="13" y="13" width="1" height="1" fill="#ffe6ff" />
+        <rect x="19" y="13" width="1" height="1" fill="#ffe6ff" />
+        <rect x="14" y="18" width="4" height="3" fill="#101018" />
+        <rect x="12" y="25" width="3" height="5" fill="#171323" />
+        <rect x="18" y="25" width="3" height="5" fill="#171323" />
+      </svg>
+    );
+  }
+  if (character.kind === 'wither-storm') {
+    return (
+      <svg class={sizeClass} viewBox="0 0 32 32" role="img" aria-label="凋灵风暴（Minecraft：故事模式）">
+        <title>凋灵风暴（Minecraft：故事模式）</title>
+        <rect x="2" y="8" width="8" height="8" fill="#292831" />
+        <rect x="12" y="4" width="8" height="12" fill="#39343e" />
+        <rect x="22" y="8" width="8" height="8" fill="#292831" />
+        <rect x="4" y="11" width="2" height="2" fill="#b23cff" />
+        <rect x="8" y="11" width="2" height="2" fill="#b23cff" />
+        <rect x="14" y="9" width="2" height="3" fill="#e246ff" />
+        <rect x="18" y="9" width="2" height="3" fill="#e246ff" />
+        <rect x="24" y="11" width="2" height="2" fill="#b23cff" />
+        <rect x="28" y="11" width="2" height="2" fill="#b23cff" />
+        <rect x="7" y="16" width="18" height="7" fill="#292831" />
+        <rect x="10" y="22" width="12" height="5" fill="#191820" />
+        <rect x="4" y="23" width="3" height="8" fill="#292831" />
+        <rect x="14" y="26" width="3" height="6" fill="#292831" />
+        <rect x="25" y="22" width="3" height="9" fill="#292831" />
+        <rect x="12" y="18" width="8" height="2" fill="#5b276d" />
       </svg>
     );
   }
@@ -123,7 +167,20 @@ function AvatarMark({ avatar, large = false }: { avatar: string; large?: boolean
       <rect x="12" y="22" width="8" height="3" fill={skin} />
       <rect x="5" y="25" width="22" height="7" fill={shirt} />
       <rect x="14" y="25" width="4" height="7" fill="#344b51" />
-      {character.value === 'minecraft-ivor' && <rect x="13" y="18" width="6" height="2" fill="#f0e6d2" />}
+      {character.value === 'minecraft-jesse' && <><rect x="13" y="25" width="6" height="3" fill="#f0e6d2" /><rect x="8" y="27" width="4" height="2" fill="#d47a55" /></>}
+      {character.value === 'minecraft-petra' && <><rect x="4" y="7" width="5" height="14" fill="#bd693b" /><rect x="9" y="22" width="3" height="7" fill="#9b3c2d" /><rect x="20" y="25" width="3" height="7" fill="#262b2a" /></>}
+      {character.value === 'minecraft-axel' && <><rect x="7" y="7" width="18" height="3" fill="#753c30" /><rect x="9" y="18" width="14" height="3" fill="#59352f" /><rect x="8" y="25" width="4" height="7" fill="#4f3534" /></>}
+      {character.value === 'minecraft-olivia' && <><rect x="9" y="12" width="6" height="4" fill="none" stroke="#25212e" stroke-width="1.5" /><rect x="17" y="12" width="6" height="4" fill="none" stroke="#25212e" stroke-width="1.5" /><rect x="14" y="13" width="4" height="1" fill="#25212e" /></>}
+      {character.value === 'minecraft-lukas' && <><rect x="5" y="7" width="5" height="8" fill="#d8bd79" /><rect x="9" y="7" width="14" height="3" fill="#d8bd79" /><rect x="14" y="25" width="4" height="7" fill="#d4b86d" /></>}
+      {character.value === 'minecraft-ivor' && <><rect x="8" y="5" width="16" height="4" fill="#e5e0d5" /><rect x="10" y="18" width="12" height="4" fill="#f0e6d2" /><rect x="12" y="25" width="8" height="7" fill="#586a46" /></>}
+      {character.value === 'minecraft-gabriel' && <><rect x="6" y="5" width="20" height="4" fill="#596c79" /><rect x="9" y="21" width="14" height="4" fill="#c7c8bd" /><rect x="12" y="13" width="3" height="2" fill="#e8d3a6" /><rect x="19" y="13" width="3" height="2" fill="#e8d3a6" /></>}
+      {character.value === 'minecraft-soren' && <><rect x="8" y="6" width="16" height="4" fill="#85827b" /><rect x="10" y="18" width="12" height="4" fill="#a9a69d" /><rect x="8" y="25" width="5" height="7" fill="#514e4a" /></>}
+      {character.value === 'minecraft-ellegaard' && <><rect x="6" y="4" width="20" height="4" fill="#574034" /><rect x="9" y="12" width="6" height="4" fill="none" stroke="#c6a767" stroke-width="1.5" /><rect x="17" y="12" width="6" height="4" fill="none" stroke="#c6a767" stroke-width="1.5" /><rect x="14" y="13" width="4" height="1" fill="#c6a767" /></>}
+      {character.value === 'minecraft-magnus' && <><rect x="4" y="6" width="6" height="7" fill="#ab4d32" /><rect x="22" y="6" width="6" height="7" fill="#ab4d32" /><rect x="10" y="18" width="12" height="4" fill="#6f382f" /><rect x="7" y="25" width="5" height="7" fill="#342d32" /></>}
+      {character.value === 'minecraft-aiden' && <><rect x="6" y="5" width="19" height="5" fill="#50372e" /><rect x="8" y="11" width="5" height="4" fill="#23262c" /><rect x="19" y="13" width="3" height="2" fill="#23262c" /><rect x="6" y="25" width="5" height="7" fill="#514338" /></>}
+      {character.value === 'minecraft-steve' && <><rect x="9" y="8" width="8" height="3" fill="#392c29" /><rect x="12" y="17" width="8" height="2" fill="#875641" /><rect x="7" y="25" width="5" height="7" fill="#3c6690" /></>}
+      {character.value === 'minecraft-alex' && <><rect x="4" y="7" width="5" height="13" fill="#c87332" /><rect x="9" y="5" width="14" height="4" fill="#c87332" /><rect x="8" y="25" width="5" height="7" fill="#5d8c45" /><rect x="19" y="25" width="5" height="7" fill="#5d8c45" /></>}
+      {character.kind === 'zombie' && <><rect x="11" y="13" width="3" height="2" fill="#d8e8c0" /><rect x="19" y="13" width="3" height="2" fill="#d8e8c0" /><rect x="13" y="18" width="6" height="2" fill="#3d554b" /></>}
     </svg>
   );
 }
@@ -145,10 +202,22 @@ export function App() {
 
   // 1 对 1 专属动画播放弹窗（仅在故事卡片上对该篇已解锁动画展示入口）
   const [playingStoryAnim, setPlayingStoryAnim] = useState<StoryRewardAnimation | null>(null);
+  const playbackRecorder = useStoryAnimationViewRecorder(activeChild?.id);
   const playingStoryAnimPlayback = playingStoryAnim
     ? resolveStoryRewardPlayback(playingStoryAnim, window.location.origin)
     : null;
   const animDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const openStoryAnimation = (animation: StoryRewardAnimation) => {
+    const playback = resolveStoryRewardPlayback(animation, window.location.origin);
+    playbackRecorder.start(animation.storyId, playback.kind);
+    setPlayingStoryAnim(animation);
+  };
+
+  const closeStoryAnimation = () => {
+    playbackRecorder.finish();
+    setPlayingStoryAnim(null);
+  };
   const [showProfileEditor, setShowProfileEditor] = useState<boolean>(false);
   const [profileName, setProfileName] = useState<string>('');
   const [profileAvatar, setProfileAvatar] = useState<string>('minecraft-jesse');
@@ -436,11 +505,11 @@ export function App() {
 
       <main class="story-grid" aria-label="故事书架（新书排最上面）">
         {sortedStories.map((st, idx) => {
-          const isOpening = openingStoryId === st.id;
-          const hasResume = (st.resume_sentence_index || 0) > 0 && st.resume_sentence_index < st.sentence_count;
-          const storyAnim = buildStoryRewardAnimation(st as any);
-          const isAnimUnlocked = Boolean(storyAnim && unlockedStoryIds.has(st.id));
-          const hasCover = Boolean(st.cover_url && !failedCoverIds[st.id]);
+	          const isOpening = openingStoryId === st.id;
+	          const hasResume = (st.resume_sentence_index || 0) > 0 && st.resume_sentence_index < st.sentence_count;
+	          const storyAnim = buildStoryRewardAnimation(st as any);
+	          const isAnimUnlocked = Boolean(storyAnim && (unlockedStoryIds.has(st.id) || st.has_completed));
+	          const hasCover = Boolean(st.cover_url && !failedCoverIds[st.id]);
 
           return (
             <article key={st.id} class="story-card">
@@ -511,7 +580,7 @@ export function App() {
                     <button
                       type="button"
                       class="btn-secondary"
-                      onClick={() => setPlayingStoryAnim(storyAnim)}
+                      onClick={() => openStoryAnimation(storyAnim)}
                     >
                       🎬 看动画
                     </button>
@@ -529,10 +598,10 @@ export function App() {
         class="reward-player-dialog"
         onClick={(e) => {
           if (e.target === animDialogRef.current) {
-            setPlayingStoryAnim(null);
+            closeStoryAnimation();
           }
         }}
-        onCancel={() => setPlayingStoryAnim(null)}
+        onCancel={closeStoryAnimation}
       >
         {playingStoryAnim && (
           <div class="reward-player-sheet">
@@ -541,7 +610,7 @@ export function App() {
               <button
                 type="button"
                 class="reader-icon-btn"
-                onClick={() => setPlayingStoryAnim(null)}
+                onClick={closeStoryAnimation}
                 aria-label="关闭动画播放"
               >
                 ✕
@@ -553,13 +622,15 @@ export function App() {
                 src={playingStoryAnimPlayback.src}
                 alt={playingStoryAnim.title}
                 class="reward-player-media"
-                onError={() => setPlayingStoryAnim(null)}
+                onError={closeStoryAnimation}
               />
             ) : playingStoryAnimPlayback?.kind === 'youtube' ? (
               <YouTubeSegmentPlayer
                 title={playingStoryAnim.title}
                 src={playingStoryAnimPlayback.src}
                 className="reward-player-media reward-player-embed"
+                onPlaybackStateChange={playbackRecorder.setPlaying}
+                onPlaybackEnded={playbackRecorder.markCompleted}
               />
             ) : (
               <video
@@ -569,7 +640,10 @@ export function App() {
                 controls
                 autoPlay
                 playsInline
-                onError={() => setPlayingStoryAnim(null)}
+                onPlay={() => playbackRecorder.setPlaying(true)}
+                onPause={() => playbackRecorder.setPlaying(false)}
+                onEnded={playbackRecorder.markCompleted}
+                onError={closeStoryAnimation}
               />
             )}
 
@@ -577,7 +651,7 @@ export function App() {
               type="button"
               class="btn-page-next"
               style={{ width: '100%' }}
-              onClick={() => setPlayingStoryAnim(null)}
+              onClick={closeStoryAnimation}
             >
               看完啦，返回书架
             </button>
@@ -630,17 +704,6 @@ export function App() {
                 </button>
               ))}
             </div>
-            <label class="profile-editor-custom-avatar">
-              <span>或输入表情 / 自定义头像标识</span>
-              <input
-                class="input-field profile-editor-input"
-                type="text"
-                value={PROFILE_AVATARS.some((choice) => choice.value === profileAvatar) ? '' : profileAvatar}
-                placeholder="例如：🌈"
-                maxLength={80}
-                onInput={(e) => setProfileAvatar((e.target as HTMLInputElement).value)}
-              />
-            </label>
           </fieldset>
 
           {profileError && <p class="profile-editor-error" role="alert">{profileError}</p>}

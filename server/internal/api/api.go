@@ -84,6 +84,19 @@ const (
 	storyPromptReviewThreshold     = 0.78
 )
 
+var allowedProfileAvatars = map[string]struct{}{
+	"minecraft-jesse": {}, "minecraft-petra": {}, "minecraft-axel": {}, "minecraft-olivia": {},
+	"minecraft-lukas": {}, "minecraft-ivor": {}, "minecraft-gabriel": {}, "minecraft-soren": {},
+	"minecraft-ellegaard": {}, "minecraft-magnus": {}, "minecraft-aiden": {}, "minecraft-steve": {},
+	"minecraft-alex": {}, "minecraft-reuben": {}, "minecraft-creeper": {}, "minecraft-enderman": {},
+	"minecraft-zombie": {}, "minecraft-ender-dragon": {}, "minecraft-wither-storm": {},
+}
+
+func isAllowedProfileAvatar(avatar string) bool {
+	_, ok := allowedProfileAvatars[avatar]
+	return ok
+}
+
 type gistPromptSyncState struct {
 	InputHash      string
 	InputStateJSON string
@@ -323,6 +336,10 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 		if req.Avatar == "" {
 			req.Avatar = "minecraft-jesse"
 		}
+		if !isAllowedProfileAvatar(req.Avatar) {
+			writeError(w, http.StatusBadRequest, "avatar must be a built-in Minecraft character")
+			return
+		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		_, err := s.db.ExecContext(r.Context(), `
 			INSERT INTO children (id, name, avatar, pin, learning_stage, prior_source, created_at, updated_at)
@@ -370,6 +387,10 @@ func (s *Server) handleChildSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		if len([]rune(req.Name)) > 50 || len([]rune(req.Avatar)) > 80 {
 			writeError(w, http.StatusBadRequest, "name or avatar is too long")
+			return
+		}
+		if !isAllowedProfileAvatar(req.Avatar) {
+			writeError(w, http.StatusBadRequest, "avatar must be a built-in Minecraft character")
 			return
 		}
 		if _, err := s.db.ExecContext(r.Context(), `
@@ -472,7 +493,121 @@ func (s *Server) handleChildSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "animation-views" {
+		s.handleChildAnimationViews(w, r, childID)
+		return
+	}
+
 	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleChildAnimationViews(w http.ResponseWriter, r *http.Request, childID string) {
+	switch r.Method {
+	case http.MethodGet:
+		rows, err := s.db.QueryContext(r.Context(), `
+			SELECT v.id, v.story_id, s.title, v.media_type, v.started_at, v.ended_at,
+			       v.watched_seconds, v.completed
+			FROM story_animation_views v
+			JOIN stories s ON s.id = v.story_id
+			WHERE v.child_id = ?
+			ORDER BY v.started_at DESC
+			LIMIT 100
+		`, childID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer func() { _ = rows.Close() }()
+
+		type animationView struct {
+			ID             string `json:"id"`
+			StoryID        string `json:"story_id"`
+			StoryTitle     string `json:"story_title"`
+			MediaType      string `json:"media_type"`
+			StartedAt      string `json:"started_at"`
+			EndedAt        string `json:"ended_at"`
+			WatchedSeconds int    `json:"watched_seconds"`
+			Completed      bool   `json:"completed"`
+		}
+		views := []animationView{}
+		for rows.Next() {
+			var view animationView
+			var completed int
+			if err := rows.Scan(&view.ID, &view.StoryID, &view.StoryTitle, &view.MediaType, &view.StartedAt, &view.EndedAt, &view.WatchedSeconds, &completed); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			view.Completed = completed != 0
+			views = append(views, view)
+		}
+		if err := rows.Err(); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"child_id": childID, "views": views})
+
+	case http.MethodPost:
+		var req struct {
+			StoryID        string `json:"story_id"`
+			MediaType      string `json:"media_type"`
+			StartedAt      string `json:"started_at"`
+			WatchedSeconds int    `json:"watched_seconds"`
+			Completed      bool   `json:"completed"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+		req.StoryID = strings.TrimSpace(req.StoryID)
+		if req.StoryID == "" || (req.MediaType != "video" && req.MediaType != "youtube" && req.MediaType != "image") {
+			writeError(w, http.StatusBadRequest, "story_id and a valid media_type are required")
+			return
+		}
+		if req.WatchedSeconds < 0 || req.WatchedSeconds > 86400 {
+			writeError(w, http.StatusBadRequest, "watched_seconds is out of range")
+			return
+		}
+		startedAt, err := time.Parse(time.RFC3339Nano, req.StartedAt)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "started_at must be an RFC3339 timestamp")
+			return
+		}
+		var childExists, storyExists int
+		if err := s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM children WHERE id = ?)`, childID).Scan(&childExists); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if childExists == 0 {
+			writeError(w, http.StatusNotFound, "child not found")
+			return
+		}
+		if err := s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM stories WHERE id = ?)`, req.StoryID).Scan(&storyExists); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if storyExists == 0 {
+			writeError(w, http.StatusNotFound, "story not found")
+			return
+		}
+		now := time.Now().UTC()
+		id := newID("animation-view")
+		completed := 0
+		if req.Completed {
+			completed = 1
+		}
+		_, err = s.db.ExecContext(r.Context(), `
+				INSERT INTO story_animation_views (id, child_id, story_id, media_type, started_at, ended_at, watched_seconds, completed)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`, id, childID, req.StoryID, req.MediaType, startedAt.UTC().Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), req.WatchedSeconds, completed)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"id": id, "started_at": startedAt.UTC().Format(time.RFC3339Nano), "ended_at": now.Format(time.RFC3339Nano)})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 type planTarget struct {
@@ -2027,16 +2162,22 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 		       COALESCE((SELECT status FROM story_animation_downloads WHERE story_id = s.id), CASE WHEN COALESCE(s.animation_url, '') <> '' THEN 'succeeded' ELSE '' END),
 		       COALESCE((SELECT last_error FROM story_animation_downloads WHERE story_id = s.id), ''),
 		       sv.id AS version_id, sv.version_number,
-		       (SELECT COUNT(*) FROM story_sentences ss WHERE ss.version_id = sv.id) AS sentence_count
+		       (SELECT COUNT(*) FROM story_sentences ss WHERE ss.version_id = sv.id) AS sentence_count,
+		       EXISTS (
+		           SELECT 1
+		           FROM reading_sessions rs
+		           JOIN story_versions read_sv ON read_sv.id = rs.story_version_id
+		           WHERE rs.child_id = ? AND read_sv.story_id = s.id AND rs.status = 'completed'
+		       ) AS has_completed
 		FROM stories s
 		JOIN story_versions sv ON sv.story_id = s.id
 		WHERE s.status = 'published' AND sv.status = 'published'
 		  AND sv.version_number = (
 		      SELECT MAX(sv2.version_number) FROM story_versions sv2
 		      WHERE sv2.story_id = s.id AND sv2.status = 'published'
-		  )
+			  )
 		ORDER BY s.created_at DESC
-	`)
+		`, childID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2059,6 +2200,7 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 		ActiveSessionID         string `json:"active_session_id,omitempty"`
 		ResumeSentenceIdx       int    `json:"resume_sentence_index"`
 		ReviewCharCount         int    `json:"review_char_count"`
+		HasCompleted            bool   `json:"has_completed"`
 		RecommendedReason       string `json:"recommended_reason,omitempty"`
 	}
 
@@ -2068,7 +2210,7 @@ func (s *Server) handleStories(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(
 			&st.ID, &st.Title, &st.Theme, &st.Description, &st.CoverURL,
 			&st.AnimationURL, &st.CreatedAt, &st.AnimationDownloadStatus, &st.AnimationDownloadError,
-			&st.LatestVersionID, &st.VersionNumber, &st.SentenceCount,
+			&st.LatestVersionID, &st.VersionNumber, &st.SentenceCount, &st.HasCompleted,
 		); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return

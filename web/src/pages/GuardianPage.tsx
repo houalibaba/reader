@@ -6,6 +6,7 @@ import {
   HealthStatusResponse,
   PlanTargetItem,
   SentenceToken,
+  StoryAnimationView,
   StoryPlanResponse,
   StorySummary,
   UpdateCheckResponse,
@@ -72,6 +73,21 @@ const PRESET_THEMES = [
   '友谊与分享（果园野餐）',
   '日常与好习惯（快乐成长）'
 ];
+
+function formatAnimationViewTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date);
+}
+
+function formatAnimationViewDuration(seconds: number): string {
+  const safeSeconds = Math.max(0, Math.floor(seconds || 0));
+  if (safeSeconds < 60) return `${safeSeconds} 秒`;
+  const minutes = Math.floor(safeSeconds / 60);
+  const remainder = safeSeconds % 60;
+  return remainder > 0 ? `${minutes} 分 ${remainder} 秒` : `${minutes} 分`;
+}
 
 const POLYPHONIC_CHARS = new Set([
   '长', '着', '行', '重', '觉', '得', '乐', '数', '只', '发',
@@ -278,6 +294,7 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
   const [showAutoGenPanel, setShowAutoGenPanel] = useState<boolean>(false);
 
   const [stories, setStories] = useState<StorySummary[]>([]);
+  const [animationViews, setAnimationViews] = useState<StoryAnimationView[]>([]);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -446,6 +463,18 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
     }
   };
 
+  const loadAnimationViews = async (childId?: string) => {
+    if (!childId) {
+      setAnimationViews([]);
+      return;
+    }
+    try {
+      setAnimationViews(await apiClient.listStoryAnimationViews(childId));
+    } catch {
+      setAnimationViews([]);
+    }
+  };
+
   const loadStoryPlan = async (childId?: string) => {
     const targetId = childId || activeChild?.id;
     if (!targetId) return;
@@ -486,6 +515,7 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
     void loadHealth();
     if (activeChild) {
       void loadStoryPlan(activeChild.id);
+      void loadAnimationViews(activeChild.id);
     }
     return () => {
       if (previewTimerRef.current !== null) {
@@ -1261,6 +1291,30 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
                     ) : (
                       <p class="empty-hint-text">暂无阅读记录。</p>
                     )}
+                    <div class="guardian-review-section" style={{ marginTop: '24px' }}>
+                      <div class="section-caption-row">
+                        <h2 class="section-caption">动画观看记录</h2>
+                        <span class="guardian-reader-meta" style={{ margin: 0 }}>
+                          {activeChild?.name || '读者'} · 最近 {animationViews.length} 次
+                        </span>
+                      </div>
+                      {animationViews.length > 0 ? (
+                        <div class="story-manage-list" aria-label="动画观看历史">
+                          {animationViews.slice(0, 30).map((view) => (
+                            <div key={view.id} class="story-manage-row">
+                              <div class="story-manage-info">
+                                <strong>{view.story_title}</strong>
+                                <span>
+                                  {formatAnimationViewTime(view.started_at)} · 播放 {formatAnimationViewDuration(view.watched_seconds)} · {view.completed ? '已看完' : '未看完'} · {view.media_type === 'youtube' ? 'YouTube' : view.media_type === 'image' ? '图片动画' : '视频'}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p class="empty-hint-text">暂时没有动画观看记录；播放至少 1 秒后会记入。</p>
+                      )}
+                    </div>
                   </div>
                 )}
               </section>
