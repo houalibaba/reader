@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"mime/multipart"
 	"net"
@@ -186,6 +187,93 @@ func TestGistPullRejectsUnsafeStoryIDAndDistributesImages(t *testing.T) {
 	handler.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for valid gist pull, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestGistPullKeepsCoverSeparateFromBodyImages(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	markerPath := filepath.Join(srv.cfg.DataDir, config.MountMarkerFile)
+	if err := os.WriteFile(markerPath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write mount marker: %v", err)
+	}
+
+	const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	pngBytes, err := base64.StdEncoding.DecodeString(pngBase64)
+	if err != nil {
+		t.Fatalf("decode test cover PNG: %v", err)
+	}
+	var gistContent string
+	mockGist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cover.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files": map[string]any{
+				"next_story.json": map[string]any{"content": gistContent},
+				"cover.png":       map[string]any{"raw_url": "http://" + r.Host + "/cover.png"},
+			},
+		})
+	}))
+	defer mockGist.Close()
+	srv.gistAPIBaseURL = mockGist.URL
+	srv.gistRawBaseURL = mockGist.URL
+	srv.allowLoopbackImageFetch = true
+
+	legacyVersion := "20261215010101"
+	legacyID := "story_cover_legacy"
+	gistContent = `{"version":"` + legacyVersion + `","story_id":"` + legacyID + `","title":"兼容旧封面","sentences":["第一句。","第二句。","第三句。","第四句。"],"image_urls":["data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `"]}`
+	legacyResult, err := srv.pullAndImportStoryFromGist(context.Background(), false)
+	if err != nil {
+		t.Fatalf("import legacy Gist story: %v", err)
+	}
+	if legacyResult.Status != "imported" || len(legacyResult.ImageURLs) != 4 {
+		t.Fatalf("expected legacy import to retain four body image slots, got %+v", legacyResult)
+	}
+	if legacyResult.CoverURL != legacyResult.ImageURLs[0] {
+		t.Fatalf("legacy payload without cover_url should keep first body image as fallback cover, got cover=%q body=%q", legacyResult.CoverURL, legacyResult.ImageURLs[0])
+	}
+
+	coverVersion := "20261215010102"
+	coverID := "story_cover_independent"
+	gistContent = `{"version":"` + coverVersion + `","story_id":"` + coverID + `","title":"独立封面故事","sentences":["第一句。","第二句。","第三句。","第四句。"],"cover_url":"` + mockGist.URL + `/cover.png","image_urls":["data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `","data:image/png;base64,` + pngBase64 + `"]}`
+	coverResult, err := srv.pullAndImportStoryFromGist(context.Background(), false)
+	if err != nil {
+		t.Fatalf("import Gist story with independent cover: %v", err)
+	}
+	if coverResult.Status != "imported" || len(coverResult.ImageURLs) != 4 {
+		t.Fatalf("expected four unchanged body image slots, got %+v", coverResult)
+	}
+	if coverResult.CoverURL == "" || coverResult.CoverURL == coverResult.ImageURLs[0] || !strings.Contains(coverResult.CoverURL, "/cover.png") {
+		t.Fatalf("expected a dedicated cover file distinct from the first body image, got cover=%q body=%q", coverResult.CoverURL, coverResult.ImageURLs[0])
+	}
+	bodyImageURLs := append([]string(nil), coverResult.ImageURLs...)
+
+	updatedResult, err := srv.pullAndImportStoryFromGist(context.Background(), false)
+	if err != nil {
+		t.Fatalf("refresh already-imported Gist cover: %v", err)
+	}
+	if updatedResult.Status != "already_imported" || updatedResult.CoverURL == updatedResult.ImageURLs[0] {
+		t.Fatalf("expected already-imported story to expose an independent cover, got %+v", updatedResult)
+	}
+	if strings.Join(updatedResult.ImageURLs, "\n") != strings.Join(bodyImageURLs, "\n") {
+		t.Fatalf("cover refresh changed body image assignments: before=%v after=%v", bodyImageURLs, updatedResult.ImageURLs)
+	}
+
+	var storedCoverURL string
+	if err := srv.db.QueryRow(`SELECT cover_url FROM stories WHERE id = ?`, coverID).Scan(&storedCoverURL); err != nil {
+		t.Fatalf("query stored independent cover: %v", err)
+	}
+	if storedCoverURL != updatedResult.CoverURL {
+		t.Fatalf("stored cover URL = %q, import result cover URL = %q", storedCoverURL, updatedResult.CoverURL)
+	}
+	coverBytes, err := os.ReadFile(mediaURLToDiskPath(srv, storedCoverURL))
+	if err != nil {
+		t.Fatalf("read saved independent cover: %v", err)
+	}
+	if string(coverBytes) == "" {
+		t.Fatal("saved independent cover is empty")
 	}
 }
 
@@ -1333,11 +1421,11 @@ func TestPatchChildProfileValidatesFieldsAndUnknownChild(t *testing.T) {
 		path string
 		body string
 		want int
-		}{
-			{path: "/api/v1/children/child_default_liuliu", body: `{"name":"  ","avatar":"minecraft-jesse"}`, want: http.StatusBadRequest},
-			{path: "/api/v1/children/child_default_liuliu", body: `{"name":"侯郡博","avatar":"custom-emoji"}`, want: http.StatusBadRequest},
-			{path: "/api/v1/children/missing-child", body: `{"name":"侯郡博","avatar":"minecraft-jesse"}`, want: http.StatusNotFound},
-		} {
+	}{
+		{path: "/api/v1/children/child_default_liuliu", body: `{"name":"  ","avatar":"minecraft-jesse"}`, want: http.StatusBadRequest},
+		{path: "/api/v1/children/child_default_liuliu", body: `{"name":"侯郡博","avatar":"custom-emoji"}`, want: http.StatusBadRequest},
+		{path: "/api/v1/children/missing-child", body: `{"name":"侯郡博","avatar":"minecraft-jesse"}`, want: http.StatusNotFound},
+	} {
 		req := httptest.NewRequest(http.MethodPatch, test.path, strings.NewReader(test.body))
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)

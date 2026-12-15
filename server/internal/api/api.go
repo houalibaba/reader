@@ -2863,6 +2863,7 @@ type gistStoryPayload struct {
 	Description     string               `json:"description"`
 	RawText         string               `json:"raw_text"`
 	Sentences       []string             `json:"sentences"`
+	CoverURL        string               `json:"cover_url"`
 	ImageURLs       []string             `json:"image_urls"`
 	Images          []string             `json:"images"`
 	AnimationURL    string               `json:"animation_url"`
@@ -3151,6 +3152,70 @@ func (s *Server) importGistStoryAnimation(ctx context.Context, imgClient *http.C
 	return s.downloadRemoteStoryAnimation(ctx, imgClient, storyID, rawAnimURL)
 }
 
+func (s *Server) downloadGistCoverImage(ctx context.Context, imgClient *http.Client, rawCoverURL string) ([]byte, string, error) {
+	const maxCoverBytes = 8 * 1024 * 1024
+	rawCoverURL = strings.TrimSpace(rawCoverURL)
+	if rawCoverURL == "" {
+		return nil, "", nil
+	}
+
+	var imageBytes []byte
+	if strings.HasPrefix(strings.ToLower(rawCoverURL), "data:") {
+		commaIdx := strings.Index(rawCoverURL, ",")
+		if commaIdx < 0 {
+			return nil, "", errors.New("invalid Gist cover data URL")
+		}
+		header := strings.ToLower(rawCoverURL[:commaIdx])
+		if !strings.HasPrefix(header, "data:image/") || !strings.Contains(header, ";base64") {
+			return nil, "", errors.New("Gist cover data URL must contain a base64 image")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawCoverURL[commaIdx+1:]))
+		if err != nil {
+			return nil, "", fmt.Errorf("decode Gist cover data URL: %w", err)
+		}
+		imageBytes = decoded
+	} else {
+		parsedURL, err := validatePublicRemoteImageURL(rawCoverURL, s.allowLoopbackImageFetch)
+		if err != nil {
+			return nil, "", err
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
+		if err != nil {
+			return nil, "", err
+		}
+		request.Header.Set("Cache-Control", "no-cache, no-store, max-age=0")
+		request.Header.Set("User-Agent", "reader-gist-sync/1.0")
+		response, err := imgClient.Do(request)
+		if err != nil {
+			return nil, "", fmt.Errorf("fetch Gist cover image: %w", err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		if response.StatusCode != http.StatusOK {
+			return nil, "", fmt.Errorf("fetch Gist cover image: unexpected HTTP status %d", response.StatusCode)
+		}
+		imageBytes, err = io.ReadAll(io.LimitReader(response.Body, maxCoverBytes+1))
+		if err != nil {
+			return nil, "", fmt.Errorf("read Gist cover image: %w", err)
+		}
+	}
+
+	if len(imageBytes) == 0 || len(imageBytes) > maxCoverBytes {
+		return nil, "", fmt.Errorf("Gist cover image size must be between 1 byte and %d bytes", maxCoverBytes)
+	}
+	extensionByMIME := map[string]string{
+		"image/jpeg": ".jpg",
+		"image/png":  ".png",
+		"image/webp": ".webp",
+		"image/gif":  ".gif",
+	}
+	imageMIME := strings.ToLower(strings.Split(http.DetectContentType(imageBytes), ";")[0])
+	ext, ok := extensionByMIME[imageMIME]
+	if !ok {
+		return nil, "", fmt.Errorf("unsupported Gist cover image type %q", imageMIME)
+	}
+	return imageBytes, ext, nil
+}
+
 func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport bool) (*gistImportResult, error) {
 	// 入口处先校验外接盘挂载标记与磁盘空间（覆盖手动拉取与凌晨 3 点定时任务），防止外接盘缺失时写入路由器闪存
 	if statusCode, storageErr := s.verifyStorageWritable(); storageErr != nil {
@@ -3278,16 +3343,16 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 	versionTag := "[GistVersion:" + verStr + "]"
 
 	if !forceImport {
-		var existingID, existingTitle, existingVersionID, existingAnimURL string
+		var existingID, existingTitle, existingVersionID, existingAnimURL, existingCoverURL string
 		err := s.db.QueryRowContext(ctx, `
-			SELECT s.id, s.title, COALESCE(s.animation_url, ''), COALESCE(
+			SELECT s.id, s.title, COALESCE(s.animation_url, ''), COALESCE(s.cover_url, ''), COALESCE(
 				(SELECT sv.id FROM story_versions sv WHERE sv.story_id = s.id AND sv.status = 'published' ORDER BY sv.version_number DESC LIMIT 1),
 				''
 			)
 				FROM stories s
 				WHERE s.description LIKE ? AND s.status != 'deleted'
 				LIMIT 1
-			`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingVersionID)
+			`, "%"+versionTag+"%").Scan(&existingID, &existingTitle, &existingAnimURL, &existingCoverURL, &existingVersionID)
 		if err == nil && existingID != "" {
 			var existingImageURLs []string
 			if existingVersionID != "" {
@@ -3301,6 +3366,26 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 					}
 					_ = rows.Close()
 				}
+			}
+			if rawCoverURL := strings.TrimSpace(payload.CoverURL); rawCoverURL != "" {
+				if existingVersionID == "" {
+					return nil, errors.New("cannot save Gist cover for a story without a published version")
+				}
+				coverBytes, coverExt, coverErr := s.downloadGistCoverImage(ctx, s.newSSRFProtectedImageClient(), rawCoverURL)
+				if coverErr != nil {
+					return nil, fmt.Errorf("download Gist story cover: %w", coverErr)
+				}
+				if statusCode, storageErr := s.verifyStorageWritable(); storageErr != nil {
+					return nil, &httpStatusError{statusCode: statusCode, err: storageErr}
+				}
+				localCoverURL, saveErr := content.SaveStoryCoverImage(s.cfg.MediaDir(), existingID, existingVersionID, coverExt, coverBytes)
+				if saveErr != nil {
+					return nil, saveErr
+				}
+				if _, dbErr := s.db.ExecContext(ctx, "UPDATE stories SET cover_url = ? WHERE id = ?", localCoverURL, existingID); dbErr != nil {
+					return nil, fmt.Errorf("update existing Gist story cover: %w", dbErr)
+				}
+				existingCoverURL = localCoverURL
 			}
 			remoteAnimURL := gistStoryAnimationURL(payload)
 			animationDownloadStatus, animationDownloadError := "", ""
@@ -3337,6 +3422,7 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 				Title:                   existingTitle,
 				Theme:                   payload.Theme,
 				Description:             payload.Description,
+				CoverURL:                existingCoverURL,
 				RawText:                 strings.Join(rawSentences, "\n"),
 				Sentences:               rawSentences,
 				SentenceCount:           len(rawSentences),
@@ -3365,6 +3451,15 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 	versionID := fmt.Sprintf("%s_v%d", storyID, nextVer)
 
 	imgClient := s.newSSRFProtectedImageClient()
+	var independentCoverBytes []byte
+	var independentCoverExt string
+	if rawCoverURL := strings.TrimSpace(payload.CoverURL); rawCoverURL != "" {
+		var coverErr error
+		independentCoverBytes, independentCoverExt, coverErr = s.downloadGistCoverImage(ctx, imgClient, rawCoverURL)
+		if coverErr != nil {
+			return nil, fmt.Errorf("download Gist story cover: %w", coverErr)
+		}
+	}
 	var customImages []content.CustomImageUpload
 	for idx, rawImg := range imgLinks {
 		u := strings.TrimSpace(rawImg)
@@ -3429,6 +3524,15 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 		return nil, &httpStatusError{statusCode: statusCode, err: storageErr}
 	}
 
+	var independentCoverURL string
+	if len(independentCoverBytes) > 0 {
+		var saveErr error
+		independentCoverURL, saveErr = content.SaveStoryCoverImage(s.cfg.MediaDir(), storyID, versionID, independentCoverExt, independentCoverBytes)
+		if saveErr != nil {
+			return nil, saveErr
+		}
+	}
+
 	var imageURLs []string
 	if len(customImages) > 0 {
 		var saveErr error
@@ -3460,8 +3564,8 @@ func (s *Server) pullAndImportStoryFromGist(ctx context.Context, forceImport boo
 		})
 	}
 
-	coverURL := ""
-	if len(imageURLs) > 0 {
+	coverURL := independentCoverURL
+	if coverURL == "" && len(imageURLs) > 0 {
 		coverURL = imageURLs[0]
 	}
 
