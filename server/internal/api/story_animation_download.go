@@ -23,7 +23,7 @@ import (
 const (
 	storyAnimationMaxAttempts       = 8
 	storyAnimationMaxClipSeconds    = 4 * 60 * 60
-	storyAnimationMaxTransferBytes  = int64(768 * 1024 * 1024)
+	storyAnimationMaxTransferBytes  = int64(2 * 1024 * 1024 * 1024)
 	storyAnimationMaxRangeBytes     = int64(4 * 1024 * 1024)
 	storyAnimationRetryBase         = time.Minute
 	storyAnimationDownloadTimeout   = 6 * time.Hour
@@ -417,7 +417,7 @@ func (s *Server) downloadClippedStoryAnimation(ctx context.Context, storyID, raw
 	}
 	stat, err := os.Stat(tmpPath)
 	if err != nil || stat.Size() < 512 || stat.Size() > storyAnimationMaxTransferBytes {
-		return "", "", "", errors.New("clipped MP4 is empty or exceeds the 768 MiB safety limit")
+		return "", "", "", errors.New("clipped MP4 is empty or exceeds the 2 GiB safety limit")
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return "", "", "", err
