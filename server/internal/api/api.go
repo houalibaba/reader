@@ -2503,12 +2503,7 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isExitingReader := payload.SessionStatus == "completed" ||
-		payload.SessionStatus == "abandoned" ||
-		payload.EndReason == "user_exit" ||
-		payload.EndReason == "finished"
-
-	if isExitingReader {
+	if payload.SessionStatus == "completed" {
 		go s.syncSessionPromptToGist(sessionID, payload.SessionStatus, payload.EndReason)
 	}
 
@@ -2795,18 +2790,23 @@ func (s *Server) handleAdminGistPushPrompt(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-const minEffectivePagesForGistSync = 7
+const minEffectiveReadingDurationForGistSync = 10 * time.Minute
 
-func (s *Server) syncSessionPromptToGist(sessionID, sessionStatus, endReason string) {
+func (s *Server) syncSessionPromptToGist(sessionID, sessionStatus, _ string) {
+	if sessionStatus != "completed" {
+		log.Printf("[gist-sync] skip: session %s is not completed", sessionID)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var childID, mode string
+	var childID string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT rs.child_id, COALESCE(rs.mode, '')
+		SELECT rs.child_id
 		FROM reading_sessions rs
 		WHERE rs.id = ?
-	`, sessionID).Scan(&childID, &mode)
+	`, sessionID).Scan(&childID)
 	if err != nil || childID == "" {
 		log.Printf("[gist-sync] skip: session %s child lookup failed: %v", sessionID, err)
 		s.gistSyncMu.Lock()
@@ -2815,22 +2815,13 @@ func (s *Server) syncSessionPromptToGist(sessionID, sessionStatus, endReason str
 		return
 	}
 
-	if strings.EqualFold(strings.TrimSpace(mode), "accompanied") {
-		log.Printf("[gist-sync] skip: session %s is accompanied mode", sessionID)
+	totalEffectiveMs, _, _ := s.computeSessionReadingStats(ctx, sessionID)
+	if time.Duration(totalEffectiveMs)*time.Millisecond <= minEffectiveReadingDurationForGistSync {
+		log.Printf("[gist-sync] skip: session %s effective reading duration %s is not above %s", sessionID, time.Duration(totalEffectiveMs)*time.Millisecond, minEffectiveReadingDurationForGistSync)
 		return
 	}
 
-	_, _, effectivePages := s.computeSessionReadingStats(ctx, sessionID)
-	if effectivePages < minEffectivePagesForGistSync {
-		log.Printf("[gist-sync] skip: session %s effective pages %d < %d", sessionID, effectivePages, minEffectivePagesForGistSync)
-		return
-	}
-
-	triggerType := "completed"
-	if endReason == "user_exit" && sessionStatus != "completed" {
-		triggerType = "partial_exit"
-	}
-	_, _, _ = s.pushChildPromptToGist(ctx, childID, triggerType)
+	_, _, _ = s.pushChildPromptToGist(ctx, childID, "completed")
 }
 
 func (s *Server) StartDailyStorySyncWorker() {
@@ -4256,7 +4247,9 @@ func (s *Server) computeSessionReadingStats(ctx context.Context, sessionID strin
 		charCount := countReadableChars(text)
 		cappedClicks := cappedClicksByView[svID]
 		pageMs := computeEffectivePageReadingMs(dwellMs, sentenceAudioMs, charCount, cappedClicks)
-		totalEffectiveMs += pageMs
+		if isValid == 1 {
+			totalEffectiveMs += pageMs
+		}
 		if isValid == 1 && pageMs > 0 && sentenceID != "" {
 			effectiveSentences[sentenceID] = struct{}{}
 		}
