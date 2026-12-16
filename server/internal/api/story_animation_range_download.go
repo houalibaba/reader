@@ -145,7 +145,7 @@ func (s *Server) tryDownloadClippedStoryAnimationByRanges(
 	}
 	stat, err := os.Stat(candidatePath)
 	if err != nil || stat.Size() < 512 || stat.Size() > storyAnimationMaxTransferBytes {
-		return "", "", "", true, fmt.Errorf("downloaded MP4 is empty or exceeds the 768 MiB safety limit (stat error: %v)", err)
+		return "", "", "", true, fmt.Errorf("downloaded MP4 is empty or exceeds the 2 GiB safety limit (stat error: %v)", err)
 	}
 	if err := os.Chmod(candidatePath, 0o644); err != nil {
 		return "", "", "", true, err

@@ -50,6 +50,75 @@ func TestParseStoryAnimationClip(t *testing.T) {
 	}
 }
 
+func TestTryDownloadClippedStoryAnimationByRangesAdmitsLongClipAndRejectsOverLimit(t *testing.T) {
+	const targetClipBytes int64 = 1_134_000_000
+	const overLimitBytes = storyAnimationMaxTransferBytes + 1
+	var requestsMu sync.Mutex
+	probeRequests := map[string]int{}
+	rangeRequests := map[string]int{}
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		objectSize := targetClipBytes * 2
+		if r.URL.Path == "/long.mp4" && r.URL.RawQuery != "" {
+			objectSize = targetClipBytes
+		}
+		if r.URL.Path == "/over-limit.mp4" {
+			objectSize = overLimitBytes
+		}
+		if r.Header.Get("Range") == "bytes=0-0" {
+			requestsMu.Lock()
+			probeRequests[r.URL.Path]++
+			requestsMu.Unlock()
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", objectSize))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("x"))
+			return
+		}
+		requestsMu.Lock()
+		rangeRequests[r.URL.Path]++
+		requestsMu.Unlock()
+		http.Error(w, "stop after transfer-limit admission", http.StatusServiceUnavailable)
+	}))
+	defer source.Close()
+
+	srv := newTestServer(t, "1234")
+	if err := os.WriteFile(filepath.Join(srv.cfg.DataDir, config.MountMarkerFile), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("create external-disk marker: %v", err)
+	}
+	srv.allowLoopbackImageFetch = true
+	storyDir := filepath.Join(srv.cfg.MediaDir(), "stories", "story_animation_large_limit")
+	if err := os.MkdirAll(storyDir, 0o755); err != nil {
+		t.Fatalf("create story media directory: %v", err)
+	}
+	clip := storyAnimationClip{Start: 0, End: 5, Duration: 5}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _, _, handled, err := srv.tryDownloadClippedStoryAnimationByRanges(ctx, "story_animation_large_limit", source.URL+"/long.mp4?start=0&end=5", clip, "unused-ffmpeg", "unused-ffprobe", storyDir)
+	if !handled || err == nil || !strings.Contains(err.Error(), "download source range") {
+		t.Fatalf("expected the 1.134 GB clip to enter bounded Range download before the test server stopped it, handled=%t err=%v", handled, err)
+	}
+	_, _, _, handled, err = srv.tryDownloadClippedStoryAnimationByRanges(ctx, "story_animation_over_limit", source.URL+"/over-limit.mp4?start=0&end=5", clip, "unused-ffmpeg", "unused-ffprobe", storyDir)
+	if handled || err != nil {
+		t.Fatalf("expected a clip above 2 GiB to fall back without a direct download, handled=%t err=%v", handled, err)
+	}
+
+	requestsMu.Lock()
+	defer requestsMu.Unlock()
+	if probeRequests["/long.mp4"] != 2 || rangeRequests["/long.mp4"] != 3 {
+		t.Fatalf("expected two probes and three bounded retry requests for the admitted long clip, probes=%d ranges=%d", probeRequests["/long.mp4"], rangeRequests["/long.mp4"])
+	}
+	if probeRequests["/over-limit.mp4"] != 1 || rangeRequests["/over-limit.mp4"] != 0 {
+		t.Fatalf("over-limit clip should stop after its size probe, probes=%d ranges=%d", probeRequests["/over-limit.mp4"], rangeRequests["/over-limit.mp4"])
+	}
+	entries, err := os.ReadDir(storyDir)
+	if err != nil {
+		t.Fatalf("read story media directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed partial download left temporary files behind: %v", entries)
+	}
+}
+
 func TestStoryAnimationUntrimmedSourceURLRemovesClipParameters(t *testing.T) {
 	rawURL := "https://archive.org/download/story.mp4?token=a%2Fb&end=4315&start=3780&download=1"
 	want := "https://archive.org/download/story.mp4?token=a%2Fb&download=1"
