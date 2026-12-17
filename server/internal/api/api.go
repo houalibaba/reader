@@ -72,6 +72,7 @@ const (
 	// Bump these when the planning algorithm or static story prompt template changes.
 	childStoryPromptAlgorithmVersion = "adaptive-plan-v1"
 	childStoryPromptTemplateVersion  = "zh-reading-prompt-v1"
+	defaultPromptSyncChildID         = "child_default_liuliu"
 	gistPromptSyncStateKey           = "aa8591c33578eb903d881cd133ec8fc3:next_prompt.md"
 
 	storyPromptTotalBudget         = 10
@@ -130,6 +131,7 @@ func NewServer(cfg *config.Config, dbConn *sql.DB, webFS fs.FS) *Server {
 	}
 	go srv.precacheAllPublishedStories()
 	srv.StartDailyStorySyncWorker()
+	srv.StartDailyPromptSyncWorker()
 	return srv
 }
 
@@ -2837,6 +2839,84 @@ func (s *Server) StartDailyStorySyncWorker() {
 			s.fetchAndImportLatestStoryFromGist()
 		}
 	}()
+}
+
+func nextDailyPromptSyncAt(now time.Time) time.Time {
+	loc := time.FixedZone("Asia/Taipei", 8*3600)
+	now = now.In(loc)
+	next := time.Date(now.Year(), now.Month(), now.Day(), 23, 50, 0, 0, loc)
+	if !now.Before(next) {
+		next = next.Add(24 * time.Hour)
+	}
+	return next
+}
+
+func (s *Server) StartDailyPromptSyncWorker() {
+	go func() {
+		for {
+			next := nextDailyPromptSyncAt(time.Now())
+			time.Sleep(time.Until(next))
+			s.syncDailyPromptIfUpdated()
+		}
+	}()
+}
+
+func (s *Server) dailyPromptSyncChildID(ctx context.Context) (string, error) {
+	state, err := s.loadGistPromptSyncState(ctx)
+	if err != nil {
+		return "", err
+	}
+	if state != nil {
+		var previousInput struct {
+			ChildID string `json:"child_id"`
+		}
+		if json.Unmarshal([]byte(state.InputStateJSON), &previousInput) == nil && previousInput.ChildID != "" {
+			var existingChildID string
+			err := s.db.QueryRowContext(ctx, `SELECT id FROM children WHERE id = ?`, previousInput.ChildID).Scan(&existingChildID)
+			if err == nil {
+				return existingChildID, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			}
+		}
+	}
+
+	var childID string
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM children WHERE id = ?`, defaultPromptSyncChildID).Scan(&childID)
+	if err == nil {
+		return childID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM children ORDER BY created_at ASC, id ASC LIMIT 1`).Scan(&childID)
+	return childID, err
+}
+
+func (s *Server) syncDailyPromptIfUpdated() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	childID, err := s.dailyPromptSyncChildID(ctx)
+	if err != nil {
+		log.Printf("[gist-sync] daily check skipped: child lookup failed: %v", err)
+		return
+	}
+	_, status, err := s.pushChildPromptToGist(ctx, childID, "daily_check")
+	if err != nil {
+		log.Printf("[gist-sync] daily check failed: %v", err)
+		return
+	}
+	if !status.Success {
+		log.Printf("[gist-sync] daily check failed: %s", status.Error)
+		return
+	}
+	if status.Unchanged {
+		log.Printf("[gist-sync] daily check: no prompt update for child %s", childID)
+		return
+	}
+	log.Printf("[gist-sync] daily check pushed prompt version %d", status.Version)
 }
 
 type gistRewardAnimation struct {

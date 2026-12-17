@@ -1044,6 +1044,61 @@ func TestGistPromptSyncRequiresCompletionAndMoreThanTenMinutes(t *testing.T) {
 	}
 }
 
+func TestNextDailyPromptSyncAtUsesTaipei2350(t *testing.T) {
+	loc := time.FixedZone("Asia/Taipei", 8*3600)
+	tests := []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{"before_daily_time", time.Date(2026, 12, 17, 23, 49, 0, 0, loc), time.Date(2026, 12, 17, 23, 50, 0, 0, loc)},
+		{"at_daily_time", time.Date(2026, 12, 17, 23, 50, 0, 0, loc), time.Date(2026, 12, 18, 23, 50, 0, 0, loc)},
+		{"utc_input", time.Date(2026, 12, 17, 15, 49, 0, 0, time.UTC), time.Date(2026, 12, 17, 23, 50, 0, 0, loc)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextDailyPromptSyncAt(tc.now); !got.Equal(tc.want) {
+				t.Fatalf("nextDailyPromptSyncAt(%s) = %s, want %s", tc.now, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDailyPromptSyncOnlyPushesWhenPromptChanges(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedPromptVocabulary(t, srv, "story_daily_prompt", "河", "he2", "河流")
+
+	promptBody := "daily prompt v1"
+	srv.buildPromptPlanForSync = func(_ context.Context, childID string, _ *childStoryPlanInputs) (*childStoryPlanResult, error) {
+		return &childStoryPlanResult{ChildID: childID, StoryGenerationPrompt: promptBody}, nil
+	}
+	attempts := 0
+	mockGist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"aa8591c33578eb903d881cd133ec8fc3"}`))
+	}))
+	defer mockGist.Close()
+	srv.gistAPIBaseURL = mockGist.URL
+	t.Setenv("GITHUB_GIST_TOKEN", "test_token_daily")
+
+	srv.syncDailyPromptIfUpdated()
+	if attempts != 1 || !srv.lastGistSyncStatus.Success || srv.lastGistSyncStatus.Trigger != "daily_check" {
+		t.Fatalf("expected first daily check to push prompt once, attempts=%d status=%+v", attempts, srv.lastGistSyncStatus)
+	}
+	srv.syncDailyPromptIfUpdated()
+	if attempts != 1 || !srv.lastGistSyncStatus.Success || !srv.lastGistSyncStatus.Unchanged {
+		t.Fatalf("expected unchanged daily prompt to avoid another PATCH, attempts=%d status=%+v", attempts, srv.lastGistSyncStatus)
+	}
+
+	srv.promptTemplateVersion = "test-template-v2"
+	promptBody = "daily prompt v2"
+	srv.syncDailyPromptIfUpdated()
+	if attempts != 2 || !srv.lastGistSyncStatus.Success || srv.lastGistSyncStatus.Trigger != "daily_check" {
+		t.Fatalf("expected changed daily prompt to push once, attempts=%d status=%+v", attempts, srv.lastGistSyncStatus)
+	}
+}
+
 func TestChildAnimationViewsStoreDetailedPlaybackHistory(t *testing.T) {
 	srv := newTestServer(t, "1234")
 	seedTestStory(t, srv, "story_animation_history")
