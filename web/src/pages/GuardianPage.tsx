@@ -5,6 +5,7 @@ import {
   GistSyncStatus,
   HealthStatusResponse,
   PlanTargetItem,
+  ReadingSessionMetric,
   SentenceToken,
   StoryAnimationView,
   StoryPlanResponse,
@@ -79,6 +80,13 @@ function formatAnimationViewTime(value: string): string {
   return Number.isNaN(date.getTime())
     ? value
     : new Intl.DateTimeFormat('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date);
+}
+
+function formatReadingSessionTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat('zh-TW', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
 }
 
 function formatAnimationViewDuration(seconds: number): string {
@@ -295,6 +303,7 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
 
   const [stories, setStories] = useState<StorySummary[]>([]);
   const [animationViews, setAnimationViews] = useState<StoryAnimationView[]>([]);
+  const [savingReadingConfirmationId, setSavingReadingConfirmationId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -389,7 +398,7 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
       (plan as any)?.reading_history ||
       [];
     if (Array.isArray(historyList) && historyList.length > 0) {
-      return historyList.map((h, idx) => ({
+      return historyList.filter((h) => Number(h.minutes ?? h.duration_minutes ?? 0) > 0).map((h, idx) => ({
         label: String(h.date || h.label || `第${idx + 1}次`).slice(-5),
         minutes: Math.max(1, Math.round(Number(h.minutes ?? h.duration_minutes ?? 10))),
         title: h.title || h.story_title || ''
@@ -406,6 +415,13 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
       };
     });
   }, [plan, sortedStories]);
+
+  const readingSessionRecords = useMemo<ReadingSessionMetric[]>(() => {
+    const list = (plan as any)?.summary?.reading_sessions;
+    return Array.isArray(list) ? [...list].reverse() : [];
+  }, [plan]);
+
+  const readingValidity = (plan as any)?.summary?.reading_validity || null;
 
   const visibleDurationPoints = useMemo(() => {
     if (chartRange === 'all') return allDurationPoints;
@@ -490,6 +506,45 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
       setErrorMsg(`拉取自适应识字计划失败：${err.message || String(err)}`);
     } finally {
       setLoadingPlan(false);
+    }
+  };
+
+  const handleSaveReadingConfirmation = async (
+    record: ReadingSessionMetric,
+    isActualReading: boolean | null
+  ) => {
+    setSavingReadingConfirmationId(record.session_id);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiClient.setReadingSessionConfirmation(pin, record.session_id, isActualReading);
+      setPlan((prev) => {
+        if (!prev) return prev;
+        const summary = prev.summary || {};
+        const currentRecords = Array.isArray(summary.reading_sessions)
+          ? summary.reading_sessions as ReadingSessionMetric[]
+          : [];
+        return {
+          ...prev,
+          summary: {
+            ...summary,
+            reading_sessions: currentRecords.map((item) =>
+              item.session_id === record.session_id
+                ? { ...item, parent_confirmed_actual_reading: isActualReading }
+                : item
+            )
+          }
+        };
+      });
+      setStatusMsg(isActualReading === null
+        ? '已恢复为程序推测；此记录暂不进入中位数基准。'
+        : isActualReading
+          ? '已确认真实阅读；该有效阅读记录可纳入中位数基准。'
+          : '已确认非真实阅读；该记录不会进入中位数基准。');
+    } catch (err: any) {
+      setErrorMsg(`保存阅读确认失败：${err.message || String(err)}`);
+    } finally {
+      setSavingReadingConfirmationId(null);
     }
   };
 
@@ -1270,10 +1325,139 @@ export function GuardianPage({ activeChild, onClose, onChildDeleted }: GuardianP
                 {statTab === 'weekly' && (
                   <div class="guardian-review-section">
                     <div class="section-caption-row">
-                      <h2 class="section-caption">本周阅读记录</h2>
+                      <h2 class="section-caption">阅读记录与真实性确认</h2>
                       <span class="guardian-reader-meta" style={{ margin: 0 }}>
                         共 {sortedStories.length} 篇故事
                       </span>
+                    </div>
+                    <div class="reading-validity-card">
+                      <div class="reading-validity-heading">
+                        <strong>点读行为参考</strong>
+                        <span>按最近 14 次阅读记录取样，只用家长确认真实阅读且有有效阅读时长的记录建立基准</span>
+                      </div>
+                      <div class="reading-validity-metrics">
+                        <span>最近 14 次既往阅读记录中的有效样本：{readingValidity?.historical_valid_records ?? 0} / 至少 7 次</span>
+                        <span>
+                          每次阅读点读率中位数：{typeof readingValidity?.median_queries_per_minute === 'number'
+                            ? `${readingValidity.median_queries_per_minute.toFixed(2)} 次/分钟`
+                            : '尚未建立'}
+                        </span>
+                        <span>
+                          今日 P：{typeof readingValidity?.current_ratio_pct === 'number'
+                            ? `${readingValidity.current_ratio_pct.toFixed(1)}%`
+                            : '暂无可比较数据'}
+                        </span>
+                      </div>
+                      <p class="reading-validity-status">
+                        {readingValidity?.status === 'normal'
+                          ? '点读行为正常（P > 80%）'
+                          : readingValidity?.status === 'possibly_normal'
+                            ? '点读行为可能正常（P > 60%）'
+                            : readingValidity?.status === 'markedly_low_query_behavior'
+                              ? '点读行为明显偏低（P < 20%）'
+                              : readingValidity?.status === 'low_query_behavior'
+                                ? '点读行为偏低（P ≤ 60%）'
+                                : readingValidity?.status === 'zero_baseline'
+                                  ? '历史点读率中位数为 0，暂不能比较'
+                                      : readingValidity?.status === 'awaiting_confirmed_reading'
+                                        ? '今日还没有家长确认且有有效阅读时长的记录'
+                                    : '最近 14 次阅读记录中的有效样本不足 7 次，暂不比较'}
+                      </p>
+                      <p class="reading-validity-note">
+                        {readingValidity?.interpretation || '没有点读或新字查询不能证明孩子没有阅读；点读频率只作辅助参考。'}
+                        {' '}全屏看图时间已从有效阅读时长中扣除。
+                      </p>
+                    </div>
+                    <div class="reading-confirmation-section">
+                      <div class="section-caption-row">
+                        <h3 class="section-caption">最近阅读会话</h3>
+                        <span class="guardian-reader-meta" style={{ margin: 0 }}>最多显示最近 30 次</span>
+                      </div>
+                      <p class="reading-confirmation-help">
+                        默认显示程序推测；家长确认后才纳入中位数样本。点读次数只是参考，未点读不代表没有阅读。
+                      </p>
+                      {readingSessionRecords.length > 0 ? (
+                        <div class="reading-confirmation-list">
+                          {readingSessionRecords.map((record) => {
+                            const isSaving = savingReadingConfirmationId === record.session_id;
+                            const inferenceLabel = record.inferred_actual_reading
+                              ? '程序推测：存在有效阅读证据'
+                              : '程序推测：有效阅读证据暂不足';
+                            const confirmedLabel = record.parent_confirmed_actual_reading === null
+                              ? inferenceLabel
+                              : record.parent_confirmed_actual_reading
+                                ? '家长已确认：真实阅读'
+                                : '家长已确认：非真实阅读';
+                            const sessionStatus = record.status === 'active'
+                              ? '进行中'
+                              : record.status === 'completed'
+                                ? '已完成'
+                                : '已中断';
+                            return (
+                              <article key={record.session_id} class="reading-confirmation-row">
+                                <div class="reading-confirmation-info">
+                                  <strong>{record.title || '未命名故事'}</strong>
+                                  <span>{formatReadingSessionTime(record.started_at)} · {sessionStatus} · {record.minutes > 0 ? `${record.minutes} 分钟` : '暂无有效阅读时长'}</span>
+                                  <span>有效阅读页 {record.valid_sentence_count} 页 · 点读 {record.character_tap_count} 次（辅助证据）</span>
+                                  {record.character_tap_texts?.length ? (
+                                    <div class="reading-query-text-group">
+                                      <span class="reading-query-text-label">查询文字（按点击次数排序）</span>
+                                      <div class="reading-query-text-list">
+                                        {record.character_tap_texts.map((item) => (
+                                          <span class="reading-query-text-chip" key={item.text}>
+                                            <span>{item.text}</span>
+                                            <b>{item.count} 次</b>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span>本次没有记录到点读查询文字</span>
+                                  )}
+                                  <span class={`reading-confirmation-status ${record.parent_confirmed_actual_reading === null ? 'is-inferred' : 'is-confirmed'}`}>
+                                    {confirmedLabel}
+                                  </span>
+                                </div>
+                                <div class="reading-confirmation-actions">
+                                  {record.parent_confirmed_actual_reading !== true && (
+                                    <button
+                                      type="button"
+                                      class="reading-confirm-btn reading-confirm-btn-primary"
+                                      disabled={isSaving}
+                                      onClick={() => void handleSaveReadingConfirmation(record, true)}
+                                    >
+                                      确认真实阅读
+                                    </button>
+                                  )}
+                                  {record.parent_confirmed_actual_reading !== false && (
+                                    <button
+                                      type="button"
+                                      class="reading-confirm-btn"
+                                      disabled={isSaving}
+                                      onClick={() => void handleSaveReadingConfirmation(record, false)}
+                                    >
+                                      确认非真实阅读
+                                    </button>
+                                  )}
+                                  {record.parent_confirmed_actual_reading !== null && (
+                                    <button
+                                      type="button"
+                                      class="reading-confirm-btn reading-confirm-btn-reset"
+                                      disabled={isSaving}
+                                      onClick={() => void handleSaveReadingConfirmation(record, null)}
+                                    >
+                                      恢复程序推测
+                                    </button>
+                                  )}
+                                  {isSaving && <span class="reading-confirm-saving">保存中…</span>}
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p class="empty-hint-text">暂无可确认的阅读会话。</p>
+                      )}
                     </div>
                     {sortedStories.length > 0 ? (
                       <div class="story-manage-list">

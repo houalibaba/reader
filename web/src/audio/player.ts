@@ -49,7 +49,10 @@ class ReaderAudioPlayer {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      await fetch(url, { signal: controller.signal });
+      const response = await fetch(url, { signal: controller.signal });
+      if (response.ok) {
+        await response.arrayBuffer();
+      }
     } catch {
       // Ignore prefetch/timeout errors
     } finally {
@@ -79,18 +82,21 @@ class ReaderAudioPlayer {
    * Silently pre-warms server-side & browser-side cache for the current sentence and its characters
    * with strict concurrency (2 workers) and per-request network timeout so the router is never saturated.
    */
-  prefetchTexts(texts: string[], language = 'zh-CN'): void {
+  prefetchTexts(texts: string[], language = 'zh-CN', priority = false): void {
     const normalizedLanguage = language.toLowerCase().startsWith('en') ? 'en' : 'zh';
     const unique = Array.from(new Set(texts.map((t) => t.trim()).filter(Boolean)));
     if (this.prefetched.size > MAX_PREFETCH_CACHE_SIZE) {
       this.prefetched.clear();
     }
+    const tasks: PrefetchTask[] = [];
     for (const text of unique) {
       const cacheKey = `${normalizedLanguage}\u0000${text}`;
       if (this.prefetched.has(cacheKey)) continue;
       this.prefetched.add(cacheKey);
-      this.pendingQueue.push({ text, language: normalizedLanguage });
+      tasks.push({ text, language: normalizedLanguage });
     }
+    if (priority) this.pendingQueue.unshift(...tasks);
+    else this.pendingQueue.push(...tasks);
     this.pumpPrefetchQueue();
   }
 

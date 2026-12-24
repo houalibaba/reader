@@ -111,3 +111,32 @@ func TestValidateManifestAllowsWhitespaceSeparatorTokens(t *testing.T) {
 		t.Fatal("expected a truly empty character token to be rejected")
 	}
 }
+
+func TestSegmentAndAnnotatePreservesPolyphoneFlagsAndContext(t *testing.T) {
+	tests := []struct {
+		name       string
+		text       string
+		tokenIdx   int
+		wantPinyin string
+		wantWord   string
+		wantPoly   bool
+	}{
+		{name: "single character retains ambiguity flag", text: "行", tokenIdx: 0, wantPinyin: "xíng", wantWord: "行", wantPoly: true},
+		{name: "bank context", text: "银行", tokenIdx: 1, wantPinyin: "háng", wantWord: "银行", wantPoly: true},
+		{name: "particle context", text: "看着", tokenIdx: 1, wantPinyin: "zhe", wantWord: "看着", wantPoly: true},
+		{name: "着急 context", text: "着急", tokenIdx: 0, wantPinyin: "zháo", wantWord: "着急", wantPoly: true},
+		{name: "land context", text: "土地", tokenIdx: 1, wantPinyin: "dì", wantWord: "土地", wantPoly: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tokens := SegmentAndAnnotate("polyphone_test", tc.text)
+			if tc.tokenIdx >= len(tokens) {
+				t.Fatalf("token index %d out of range for %q", tc.tokenIdx, tc.text)
+			}
+			got := tokens[tc.tokenIdx]
+			if got.Pinyin != tc.wantPinyin || got.Word != tc.wantWord || got.IsPolyphone != tc.wantPoly {
+				t.Fatalf("token = (pinyin=%q, word=%q, poly=%t), want (%q, %q, %t)", got.Pinyin, got.Word, got.IsPolyphone, tc.wantPinyin, tc.wantWord, tc.wantPoly)
+			}
+		})
+	}
+}

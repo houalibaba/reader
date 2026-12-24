@@ -10,7 +10,11 @@ func init() {
 		}
 	}
 	for ch, py := range builtinPrimaryOverrides {
-		SingleCharDict[ch] = struct{ Pinyin string; Poly bool }{Pinyin: py, Poly: false}
+		// The override selects a default reading; it must not erase an existing
+		// ambiguity marker used by contextual pronunciation handling.
+		singleChar := SingleCharDict[ch]
+		singleChar.Pinyin = py
+		SingleCharDict[ch] = singleChar
 	}
 	for w, entry := range builtinExtraContextWords {
 		if _, exists := ContextWordDict[w]; !exists {

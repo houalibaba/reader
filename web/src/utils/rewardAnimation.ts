@@ -257,17 +257,6 @@ export function evaluateAndUnlockStoryAnimation(
   };
 
   const alreadyUnlocked = isStoryAnimationUnlocked(input.childId, input.storyId);
-  if (alreadyUnlocked) {
-    return {
-      qualified: true,
-      newlyUnlocked: false,
-      alreadyUnlocked: true,
-      reason: 'already_unlocked',
-      message: '本篇故事的专属动画已解锁，可以随时点击重温！',
-      animation
-    };
-  }
-
   const total = Math.max(1, input.totalSentences);
   let validPages = 0;
   let totalActiveMs = 0;
@@ -304,6 +293,17 @@ export function evaluateAndUnlockStoryAnimation(
       reason: 'low_interaction',
       message: '点一点不认识的字，或者听一听整句朗读，就能解锁本篇专属动画哦！',
       animation: null
+    };
+  }
+
+  if (alreadyUnlocked) {
+    return {
+      qualified: true,
+      newlyUnlocked: false,
+      alreadyUnlocked: true,
+      reason: 'already_unlocked',
+      message: '本篇故事的专属动画已解锁，可以随时点击重温！',
+      animation
     };
   }
 

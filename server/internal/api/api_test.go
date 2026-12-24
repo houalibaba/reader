@@ -1498,3 +1498,137 @@ func TestPatchChildProfileValidatesFieldsAndUnknownChild(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeSessionReadingStatsSubtractsFullscreenImageTime(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_fullscreen_time")
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_fullscreen_time', 'story_fullscreen_time', 1, ?, 'fullscreen-checksum', 'published')`, strings.Repeat("读", 60)); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sentence_fullscreen_time', 'version_fullscreen_time', 0, ?)`, strings.Repeat("读", 60)); err != nil {
+		t.Fatalf("seed story sentence: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status) VALUES ('session_fullscreen_time', 'child_default_liuliu', 'version_fullscreen_time', 'solo', 'completed')`); err != nil {
+		t.Fatalf("seed reading session: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, dwell_time_ms, is_valid) VALUES ('view_fullscreen_time', 'session_fullscreen_time', 'sentence_fullscreen_time', ?, 60000, 1)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("seed sentence view: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_view_image_times (sentence_view_id, image_fullscreen_ms) VALUES ('view_fullscreen_time', 20000)`); err != nil {
+		t.Fatalf("seed fullscreen time: %v", err)
+	}
+
+	effectiveMs, viewCount, effectiveSentenceCount := srv.computeSessionReadingStats(context.Background(), "session_fullscreen_time")
+	if effectiveMs != 40000 || viewCount != 1 || effectiveSentenceCount != 1 {
+		t.Fatalf("expected 40s effective reading across one effective page, got ms=%d views=%d pages=%d", effectiveMs, viewCount, effectiveSentenceCount)
+	}
+}
+
+func TestAdminReadingConfirmationRequiresPinAndCanBeRevisedOrCleared(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_reading_confirmation")
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_reading_confirmation', 'story_reading_confirmation', 1, '测试文本', 'confirmation-checksum', 'published')`); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status) VALUES ('session_reading_confirmation', 'child_default_liuliu', 'version_reading_confirmation', 'solo', 'completed')`); err != nil {
+		t.Fatalf("seed reading session: %v", err)
+	}
+
+	handler := srv.Routes()
+	post := func(pin, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/sessions/session_reading_confirmation/reading-confirmation", strings.NewReader(body))
+		req.Header.Set("X-Guardian-Pin", pin)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post("0000", `{"is_actual_reading":true}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong PIN status = %d, want %d: %s", rec.Code, http.StatusUnauthorized, rec.Body.String())
+	}
+	if rec := post("1234", `{"is_actual_reading":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("confirm true status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var confirmed int
+	if err := srv.db.QueryRow(`SELECT is_actual_reading FROM reading_session_reading_confirmations WHERE session_id = 'session_reading_confirmation'`).Scan(&confirmed); err != nil {
+		t.Fatalf("query true confirmation: %v", err)
+	}
+	if confirmed != 1 {
+		t.Fatalf("confirmed value = %d, want 1", confirmed)
+	}
+	if rec := post("1234", `{"is_actual_reading":false}`); rec.Code != http.StatusOK {
+		t.Fatalf("revise false status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if err := srv.db.QueryRow(`SELECT is_actual_reading FROM reading_session_reading_confirmations WHERE session_id = 'session_reading_confirmation'`).Scan(&confirmed); err != nil {
+		t.Fatalf("query revised confirmation: %v", err)
+	}
+	if confirmed != 0 {
+		t.Fatalf("revised value = %d, want 0", confirmed)
+	}
+	if rec := post("1234", `{"is_actual_reading":null}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear confirmation status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var remaining int
+	if err := srv.db.QueryRow(`SELECT COUNT(*) FROM reading_session_reading_confirmations WHERE session_id = 'session_reading_confirmation'`).Scan(&remaining); err != nil {
+		t.Fatalf("query cleared confirmation: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("confirmation rows after clear = %d, want 0", remaining)
+	}
+}
+
+func TestSessionCharacterTapTextsAreGroupedAndSortedByClickCount(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_tap_texts")
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_tap_texts', 'story_tap_texts', 1, '小河旁的森林', 'tap-text-checksum', 'published')`); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sentence_tap_texts', 'version_tap_texts', 0, '小河旁的森林')`); err != nil {
+		t.Fatalf("seed story sentence: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO reading_sessions (id, child_id, story_version_id, mode, status) VALUES ('session_tap_texts', 'child_default_liuliu', 'version_tap_texts', 'solo', 'completed')`); err != nil {
+		t.Fatalf("seed reading session: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_views (id, session_id, sentence_id, entered_at, dwell_time_ms, is_valid) VALUES ('view_tap_texts', 'session_tap_texts', 'sentence_tap_texts', ?, 5000, 1)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatalf("seed sentence view: %v", err)
+	}
+	for _, token := range []struct {
+		id, character, word string
+		tokenIndex          int
+	}{
+		{id: "token_river_h", character: "河", word: "小河", tokenIndex: 0},
+		{id: "token_river_x", character: "小", word: "小河", tokenIndex: 1},
+		{id: "token_forest", character: "森", word: "森林", tokenIndex: 2},
+	} {
+		if _, err := srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index) VALUES (?, 'sentence_tap_texts', ?, ?, 'x', ?, 0)`, token.id, token.tokenIndex, token.character, token.word); err != nil {
+			t.Fatalf("seed token %s: %v", token.id, err)
+		}
+	}
+	insertEvent := func(id, tokenID, character string, valid int) {
+		t.Helper()
+		if _, err := srv.db.Exec(`INSERT INTO character_events (id, sentence_view_id, token_id, character, pinyin_played, is_valid) VALUES (?, 'view_tap_texts', ?, ?, 'x', ?)`, id, tokenID, character, valid); err != nil {
+			t.Fatalf("seed character event %s: %v", id, err)
+		}
+	}
+	insertEvent("event_river_1", "token_river_h", "河", 1)
+	insertEvent("event_river_2", "token_river_h", "河", 1)
+	insertEvent("event_river_3", "token_river_x", "小", 1)
+	insertEvent("event_forest_1", "token_forest", "森", 1)
+	insertEvent("event_forest_2", "token_forest", "森", 1)
+	insertEvent("event_forest_3", "token_forest", "森", 1)
+	insertEvent("event_forest_4", "token_forest", "森", 1)
+	insertEvent("event_forest_5", "token_forest", "森", 0)
+
+	got := srv.sessionCharacterTapTexts(context.Background(), "session_tap_texts")
+	if len(got) != 3 {
+		t.Fatalf("query text entries = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].Text != "森" || got[0].Count != 4 {
+		t.Fatalf("first query text = %+v, want 森 with 4 clicks", got[0])
+	}
+	if got[1].Text != "河" || got[1].Count != 2 {
+		t.Fatalf("second query text = %+v, want 河 with 2 clicks", got[1])
+	}
+	if got[2].Text != "小" || got[2].Count != 1 {
+		t.Fatalf("third query text = %+v, want 小 with 1 click", got[2])
+	}
+}

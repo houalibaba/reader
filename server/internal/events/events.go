@@ -14,13 +14,14 @@ const (
 )
 
 type SentenceViewInput struct {
-	ID            string  `json:"id"`
-	SentenceID    string  `json:"sentence_id"`
-	EnteredAt     string  `json:"entered_at"`
-	ExitedAt      *string `json:"exited_at,omitempty"`
-	TotalElapsed  int64   `json:"total_elapsed_ms"`
-	IsRevisit     bool    `json:"is_revisit"`
-	ClientVersion string  `json:"client_version,omitempty"`
+	ID                string  `json:"id"`
+	SentenceID        string  `json:"sentence_id"`
+	EnteredAt         string  `json:"entered_at"`
+	ExitedAt          *string `json:"exited_at,omitempty"`
+	TotalElapsed      int64   `json:"total_elapsed_ms"`
+	ImageFullscreenMs int64   `json:"image_fullscreen_ms,omitempty"`
+	IsRevisit         bool    `json:"is_revisit"`
+	ClientVersion     string  `json:"client_version,omitempty"`
 }
 
 type CharacterEventInput struct {
@@ -137,6 +138,16 @@ func (s *Service) IngestBatch(ctx context.Context, sessionID string, payload Bat
 		`, sv.ID, sessionID, sv.SentenceID, sv.EnteredAt, sv.ExitedAt, revisitInt, sv.ClientVersion)
 		if err != nil {
 			return nil, fmt.Errorf("upsert sentence_view %s: %w", sv.ID, err)
+		}
+		if sv.ImageFullscreenMs > 0 {
+			if _, err := tx.ExecContext(ctx, `
+					INSERT INTO sentence_view_image_times (sentence_view_id, image_fullscreen_ms)
+					VALUES (?, ?)
+					ON CONFLICT(sentence_view_id) DO UPDATE SET
+						image_fullscreen_ms = MAX(sentence_view_image_times.image_fullscreen_ms, excluded.image_fullscreen_ms)
+				`, sv.ID, sv.ImageFullscreenMs); err != nil {
+				return nil, fmt.Errorf("upsert fullscreen image time for %s: %w", sv.ID, err)
+			}
 		}
 		res.ProcessedViews++
 	}

@@ -45,6 +45,11 @@ type gistSyncStatus struct {
 	Error      string `json:"error,omitempty"`
 }
 
+type readingQueryTextMetric struct {
+	Text  string `json:"text"`
+	Count int    `json:"count"`
+}
+
 type Server struct {
 	cfg                     *config.Config
 	db                      *sql.DB
@@ -153,6 +158,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/admin/gist-push-prompt", s.requireGuardianPIN(s.handleAdminGistPushPrompt))
 	mux.HandleFunc("/api/v1/admin/export", s.requireGuardianPIN(s.handleAdminExport))
 	mux.HandleFunc("/api/v1/admin/events/", s.requireGuardianPIN(s.handleAdminEventValidity))
+	mux.HandleFunc("/api/v1/admin/sessions/", s.requireGuardianPIN(s.handleAdminReadingSessionSubroutes))
 	mux.HandleFunc("/api/v1/admin/stories/", s.requireGuardianPIN(s.handleAdminStoriesSubroutes))
 	mux.HandleFunc("/api/v1/admin/update/check", s.requireGuardianPIN(s.handleAdminUpdateCheck))
 	mux.HandleFunc("/api/v1/admin/update/apply", s.requireGuardianPIN(s.handleAdminUpdateApply))
@@ -1313,9 +1319,17 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 	forgettingCount := len(reviewTargets) + len(observeTargets)
 
 	type sessionMetric struct {
-		Date    string `json:"date"`
-		Minutes int    `json:"minutes"`
-		Title   string `json:"title"`
+		SessionID                    string                   `json:"session_id"`
+		Date                         string                   `json:"date"`
+		StartedAt                    string                   `json:"started_at"`
+		Minutes                      int                      `json:"minutes"`
+		Title                        string                   `json:"title"`
+		Status                       string                   `json:"status"`
+		ValidSentenceCount           int                      `json:"valid_sentence_count"`
+		CharacterTapCount            int                      `json:"character_tap_count"`
+		CharacterTapTexts            []readingQueryTextMetric `json:"character_tap_texts"`
+		InferredActualReading        bool                     `json:"inferred_actual_reading"`
+		ParentConfirmedActualReading *bool                    `json:"parent_confirmed_actual_reading"`
 	}
 	cstLoc := time.FixedZone("CST", 8*3600)
 	sevenDaysAgo := now.AddDate(0, 0, -7)
@@ -1331,15 +1345,19 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 		title      string
 		startedStr string
 		endedStr   string
+		status     string
 		curIdx     int
+		confirmed  sql.NullInt64
 	}
 	var rawSessions []rawSessRow
 
 	sessRows, sessErr := s.db.QueryContext(ctx, `
-		SELECT rs.id, COALESCE(s.title, ''), rs.started_at, COALESCE(rs.ended_at, ''), rs.current_sentence_index
+		SELECT rs.id, COALESCE(s.title, ''), rs.started_at, COALESCE(rs.ended_at, ''), rs.status,
+		       rs.current_sentence_index, c.is_actual_reading
 		FROM reading_sessions rs
 		LEFT JOIN story_versions sv ON rs.story_version_id = sv.id
 		LEFT JOIN stories s ON sv.story_id = s.id
+		LEFT JOIN reading_session_reading_confirmations c ON c.session_id = rs.id
 		WHERE rs.child_id = ?
 		ORDER BY rs.started_at DESC
 		LIMIT 30
@@ -1347,7 +1365,7 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 	if sessErr == nil {
 		for sessRows.Next() {
 			var r rawSessRow
-			if err := sessRows.Scan(&r.id, &r.title, &r.startedStr, &r.endedStr, &r.curIdx); err != nil {
+			if err := sessRows.Scan(&r.id, &r.title, &r.startedStr, &r.endedStr, &r.status, &r.curIdx, &r.confirmed); err != nil {
 				continue
 			}
 			rawSessions = append(rawSessions, r)
@@ -1360,49 +1378,123 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 		if !okStart {
 			continue
 		}
-		effMs, viewCount := s.computeSessionReadingMs(ctx, r.id)
+		effMs, viewCount, effectiveSentenceCount := s.computeSessionReadingStats(ctx, r.id)
+		characterTapCount := s.countSessionCharacterTaps(ctx, r.id)
+		// The suggestion uses valid, timed sentence exposure only; character taps add context but are not required.
+		inferredActualReading := effectiveSentenceCount > 0 && effMs > 0
+		var parentConfirmedActualReading *bool
+		if r.confirmed.Valid {
+			confirmed := r.confirmed.Int64 == 1
+			parentConfirmedActualReading = &confirmed
+		}
 		mins := 0
-		if viewCount > 0 {
-			if effMs > 0 {
-				allDwellMs += effMs
+		countsAsActualReading := readingSessionCountsAsActual(inferredActualReading, r.confirmed.Valid, parentConfirmedActualReading != nil && *parentConfirmedActualReading)
+		if countsAsActualReading {
+			if viewCount > 0 {
+				if effMs > 0 {
+					allDwellMs += effMs
+					if !startT.Before(sevenDaysAgo) {
+						weeklyDwellMs += effMs
+					}
+					mins = int(math.Round(float64(effMs) / 60000.0))
+					if mins < 1 {
+						mins = 1
+					}
+				}
+			} else {
+				if endT, okEnd := parseSQLiteTime(r.endedStr); okEnd && endT.After(startT) {
+					diffMins := int(math.Round(endT.Sub(startT).Minutes()))
+					if diffMins >= 1 && diffMins <= 120 {
+						mins = diffMins
+					}
+				}
+				if mins <= 0 && r.curIdx > 0 {
+					est := int(math.Round(float64(r.curIdx+1) * 0.6))
+					if est < 1 {
+						est = 1
+					}
+					mins = est
+				}
+				allFallbackMins += mins
 				if !startT.Before(sevenDaysAgo) {
-					weeklyDwellMs += effMs
-				}
-				mins = int(math.Round(float64(effMs) / 60000.0))
-				if mins < 1 {
-					mins = 1
+					weeklyFallbackMins += mins
 				}
 			}
-		} else {
-			if endT, okEnd := parseSQLiteTime(r.endedStr); okEnd && endT.After(startT) {
-				diffMins := int(math.Round(endT.Sub(startT).Minutes()))
-				if diffMins >= 1 && diffMins <= 120 {
-					mins = diffMins
-				}
-			}
-			if mins <= 0 && r.curIdx > 0 {
-				est := int(math.Round(float64(r.curIdx+1) * 0.6))
-				if est < 1 {
-					est = 1
-				}
-				mins = est
-			}
-			allFallbackMins += mins
 			if !startT.Before(sevenDaysAgo) {
-				weeklyFallbackMins += mins
+				weeklyReadCount++
 			}
 		}
-		if !startT.Before(sevenDaysAgo) {
-			weeklyReadCount++
-		}
-		if mins > 0 {
-			recentSessionsRev = append(recentSessionsRev, sessionMetric{
-				Date:    startT.In(cstLoc).Format("01-02"),
-				Minutes: mins,
-				Title:   r.title,
-			})
-		}
+		recentSessionsRev = append(recentSessionsRev, sessionMetric{
+			SessionID:                    r.id,
+			Date:                         startT.In(cstLoc).Format("01-02"),
+			StartedAt:                    startT.In(cstLoc).Format(time.RFC3339),
+			Minutes:                      mins,
+			Title:                        r.title,
+			Status:                       r.status,
+			ValidSentenceCount:           effectiveSentenceCount,
+			CharacterTapCount:            characterTapCount,
+			CharacterTapTexts:            s.sessionCharacterTapTexts(ctx, r.id),
+			InferredActualReading:        inferredActualReading,
+			ParentConfirmedActualReading: parentConfirmedActualReading,
+		})
 	}
+
+	historyRecords := make([]readingSessionHistoryRecord, 0, 21)
+	currentReadingRecord := confirmedReadingRecordMetric{}
+	todayStart := time.Date(now.In(cstLoc).Year(), now.In(cstLoc).Month(), now.In(cstLoc).Day(), 0, 0, 0, 0, cstLoc)
+	tomorrowStart := todayStart.AddDate(0, 0, 1)
+	historyWindowRecordCount := 0
+	confirmedRows, confirmedErr := s.db.QueryContext(ctx, `
+		SELECT rs.id, rs.started_at, c.is_actual_reading
+		FROM reading_sessions rs
+		LEFT JOIN reading_session_reading_confirmations c ON c.session_id = rs.id
+		WHERE rs.child_id = ?
+		ORDER BY rs.started_at DESC
+	`, childID)
+	if confirmedErr == nil {
+		for confirmedRows.Next() {
+			var sessionID, startedStr string
+			var parentConfirmed sql.NullInt64
+			if err := confirmedRows.Scan(&sessionID, &startedStr, &parentConfirmed); err != nil {
+				continue
+			}
+			startedAt, ok := parseSQLiteTime(startedStr)
+			if !ok {
+				continue
+			}
+			if !startedAt.Before(todayStart) {
+				if startedAt.Before(tomorrowStart) && parentConfirmed.Valid && parentConfirmed.Int64 == 1 {
+					effectiveMs, _, _ := s.computeSessionReadingStats(ctx, sessionID)
+					if effectiveMs > 0 {
+						currentReadingRecord.effectiveReadingMs += effectiveMs
+						currentReadingRecord.characterTapCount += s.countSessionCharacterTaps(ctx, sessionID)
+					}
+				}
+				continue
+			}
+			if historyWindowRecordCount < 14 {
+				historyWindowRecordCount++
+			}
+			historyRecord := readingSessionHistoryRecord{
+				parentConfirmedActualReading: parentConfirmed.Valid && parentConfirmed.Int64 == 1,
+			}
+			if historyRecord.parentConfirmedActualReading {
+				effectiveMs, _, _ := s.computeSessionReadingStats(ctx, sessionID)
+				if effectiveMs > 0 {
+					historyRecord.metric = confirmedReadingRecordMetric{
+						effectiveReadingMs: effectiveMs,
+						characterTapCount:  s.countSessionCharacterTaps(ctx, sessionID),
+					}
+				}
+			}
+			historyRecords = append(historyRecords, historyRecord)
+			if historyWindowRecordCount >= 14 && len(selectReadingValidityBaseline(historyRecords)) >= 7 {
+				break
+			}
+		}
+		_ = confirmedRows.Close()
+	}
+	historicalReadingRecords := selectReadingValidityBaseline(historyRecords)
 
 	readingSessions := make([]sessionMetric, 0, len(recentSessionsRev))
 	for i := len(recentSessionsRev) - 1; i >= 0; i-- {
@@ -1414,6 +1506,7 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 	if totalReadMinutes == 0 {
 		totalReadMinutes = allMinutes
 	}
+	readingValidity := buildReadingValiditySummary(historicalReadingRecords, currentReadingRecord)
 
 	scaffoldChars := buildScaffoldCharSet(foundationalScaffoldWords)
 
@@ -1535,6 +1628,7 @@ func (s *Server) buildChildStoryPlanFromInputs(ctx context.Context, childID stri
 			"weekly_read_count":           weeklyReadCount,
 			"total_read_minutes":          totalReadMinutes,
 			"reading_sessions":            readingSessions,
+			"reading_validity":            readingValidity,
 		},
 		ReadingScience: map[string]any{
 			"reading_duration_minutes":      10,
@@ -4308,11 +4402,16 @@ func (s *Server) computeSessionReadingStats(ctx context.Context, sessionID strin
 			svw.is_valid,
 			svw.dwell_time_ms,
 			COALESCE(ss.text, ''),
-			COALESCE((
-				SELECT SUM(CASE WHEN ae.play_duration_ms > 0 THEN ae.play_duration_ms ELSE 0 END)
-				FROM audio_events ae
-				WHERE ae.sentence_view_id = svw.id AND ae.audio_type = 'sentence'
-			), 0) AS sentence_audio_ms
+				COALESCE((
+					SELECT SUM(CASE WHEN ae.play_duration_ms > 0 THEN ae.play_duration_ms ELSE 0 END)
+					FROM audio_events ae
+					WHERE ae.sentence_view_id = svw.id AND ae.audio_type = 'sentence'
+				), 0) AS sentence_audio_ms,
+				COALESCE((
+					SELECT image_fullscreen_ms
+					FROM sentence_view_image_times
+					WHERE sentence_view_id = svw.id
+				), 0) AS image_fullscreen_ms
 		FROM sentence_views svw
 		LEFT JOIN story_sentences ss ON ss.id = svw.sentence_id
 		WHERE svw.session_id = ?
@@ -4328,14 +4427,18 @@ func (s *Server) computeSessionReadingStats(ctx context.Context, sessionID strin
 	for svRows.Next() {
 		var svID, sentenceID, text string
 		var isValid int
-		var dwellMs, sentenceAudioMs int64
-		if err := svRows.Scan(&svID, &sentenceID, &isValid, &dwellMs, &text, &sentenceAudioMs); err != nil {
+		var dwellMs, sentenceAudioMs, imageFullscreenMs int64
+		if err := svRows.Scan(&svID, &sentenceID, &isValid, &dwellMs, &text, &sentenceAudioMs, &imageFullscreenMs); err != nil {
 			continue
 		}
 		viewCount++
 		charCount := countReadableChars(text)
 		cappedClicks := cappedClicksByView[svID]
 		pageMs := computeEffectivePageReadingMs(dwellMs, sentenceAudioMs, charCount, cappedClicks)
+		pageMs -= imageFullscreenMs
+		if pageMs < 0 {
+			pageMs = 0
+		}
 		if isValid == 1 {
 			totalEffectiveMs += pageMs
 		}
@@ -4344,4 +4447,98 @@ func (s *Server) computeSessionReadingStats(ctx context.Context, sessionID strin
 		}
 	}
 	return totalEffectiveMs, viewCount, len(effectiveSentences)
+}
+
+func (s *Server) countSessionCharacterTaps(ctx context.Context, sessionID string) int {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM character_events ce
+		JOIN sentence_views sv ON sv.id = ce.sentence_view_id
+		WHERE sv.session_id = ? AND ce.is_valid = 1
+	`, sessionID).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+func (s *Server) sessionCharacterTapTexts(ctx context.Context, sessionID string) []readingQueryTextMetric {
+	results := make([]readingQueryTextMetric, 0)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT TRIM(ce.character) AS query_text, COUNT(*) AS tap_count
+		FROM character_events ce
+		JOIN sentence_views sv ON sv.id = ce.sentence_view_id
+		WHERE sv.session_id = ? AND ce.is_valid = 1
+		GROUP BY query_text
+		ORDER BY tap_count DESC, query_text COLLATE NOCASE ASC
+	`, sessionID)
+	if err != nil {
+		return results
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var metric readingQueryTextMetric
+		if err := rows.Scan(&metric.Text, &metric.Count); err != nil {
+			continue
+		}
+		results = append(results, metric)
+	}
+	return results
+}
+
+func (s *Server) handleAdminReadingSessionSubroutes(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/sessions/"), "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "reading-confirmation" {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	sessionID := parts[0]
+	var req struct {
+		IsActualReading *bool `json:"is_actual_reading"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	var exists int
+	if err := s.db.QueryRowContext(r.Context(), "SELECT 1 FROM reading_sessions WHERE id = ?", sessionID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "reading session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if req.IsActualReading == nil {
+		if _, err := s.db.ExecContext(r.Context(), "DELETE FROM reading_session_reading_confirmations WHERE session_id = ?", sessionID); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		value := 0
+		if *req.IsActualReading {
+			value = 1
+		}
+		if _, err := s.db.ExecContext(r.Context(), `
+			INSERT INTO reading_session_reading_confirmations (session_id, is_actual_reading, confirmed_at)
+			VALUES (?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(session_id) DO UPDATE SET
+				is_actual_reading = excluded.is_actual_reading,
+				confirmed_at = CURRENT_TIMESTAMP
+		`, sessionID, value); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":                      sessionID,
+		"parent_confirmed_actual_reading": req.IsActualReading,
+	})
 }

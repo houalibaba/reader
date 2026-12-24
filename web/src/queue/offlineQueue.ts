@@ -6,6 +6,7 @@ export interface QueuedSentenceView {
   entered_at: string;
   exited_at?: string;
   total_elapsed_ms: number;
+  image_fullscreen_ms?: number;
   is_revisit: boolean;
   client_version: string;
 }

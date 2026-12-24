@@ -62,6 +62,10 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   const enteredAtPerfRef = useRef<number>(performance.now());
   const hiddenStartedAtRef = useRef<number | null>(null);
   const pageBgHiddenMsRef = useRef<number>(0);
+  const imageFullscreenMsRef = useRef<number>(0);
+  const imageFullscreenStartedAtPerfRef = useRef<number | null>(null);
+  const imageFullscreenHiddenMsRef = useRef<number>(0);
+  const imageFullscreenHiddenStartedAtPerfRef = useRef<number | null>(null);
   const lifecycleExitFlushedRef = useRef<boolean>(false);
   const visitedIndicesRef = useRef<Set<number>>(new Set());
   const highlightTimerRef = useRef<number | null>(null);
@@ -135,6 +139,20 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       (pageActiveMsRef.current[sentenceIndex] || 0) + activeMs;
   };
 
+  const currentImageFullscreenMs = (nowPerf: number) => {
+    let elapsed = imageFullscreenMsRef.current;
+    if (imageFullscreenStartedAtPerfRef.current !== null) {
+      const ongoingHiddenMs = imageFullscreenHiddenStartedAtPerfRef.current === null
+        ? 0
+        : Math.max(0, nowPerf - imageFullscreenHiddenStartedAtPerfRef.current);
+      elapsed += Math.max(
+        0,
+        nowPerf - imageFullscreenStartedAtPerfRef.current - imageFullscreenHiddenMsRef.current - ongoingHiddenMs
+      );
+    }
+    return Math.round(elapsed);
+  };
+
   const flushCurrentSentenceView = async (
     nextIndex: number,
     status: 'active' | 'completed' | 'abandoned' = 'active',
@@ -166,6 +184,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
             entered_at: enteredAtIsoRef.current,
             exited_at: exitedIso,
             total_elapsed_ms: totalElapsedMs,
+            image_fullscreen_ms: currentImageFullscreenMs(nowPerf),
             is_revisit: isRevisit,
             client_version: '0.5.0'
           }
@@ -209,6 +228,10 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
     enteredAtIsoRef.current = new Date().toISOString();
     enteredAtPerfRef.current = performance.now();
     pageBgHiddenMsRef.current = 0;
+    imageFullscreenMsRef.current = 0;
+    imageFullscreenStartedAtPerfRef.current = null;
+    imageFullscreenHiddenMsRef.current = 0;
+    imageFullscreenHiddenStartedAtPerfRef.current = null;
     charEventsRef.current = [];
     audioEventsRef.current = [];
     visibilityEventsRef.current = [];
@@ -228,8 +251,9 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       const polyphoneWords = currentSentence.tokens
         .filter((token) => token.is_polyphone)
         .map((token) => characterSpeechRequest(token).text);
+      audioPlayer.prefetchTexts([...polyphoneWords, ...chars], 'zh-CN', true);
+      audioPlayer.prefetchTexts([currentSentence.text]);
       audioPlayer.prefetchTexts(englishWordsFromTokens(currentSentence.tokens), 'en-US');
-      audioPlayer.prefetchTexts([currentSentence.text, ...chars, ...polyphoneWords]);
     }
 
     // 静默预加载下一句插图
@@ -249,7 +273,11 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
       const nowIso = new Date().toISOString();
       if (document.visibilityState === 'hidden') {
         if (hiddenStartedAtRef.current !== null) return;
-        hiddenStartedAtRef.current = performance.now();
+        const hiddenAtPerf = performance.now();
+        hiddenStartedAtRef.current = hiddenAtPerf;
+        if (imageFullscreenStartedAtPerfRef.current !== null && imageFullscreenHiddenStartedAtPerfRef.current === null) {
+          imageFullscreenHiddenStartedAtPerfRef.current = hiddenAtPerf;
+        }
         visibilityEventsRef.current.push({
           id: makeUUID('ve'),
           sentence_view_id: viewIdRef.current,
@@ -259,8 +287,13 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
         });
         flushOnLifecycleExit();
       } else if (document.visibilityState === 'visible' && hiddenStartedAtRef.current !== null) {
-        const bgMs = Math.max(0, Math.round(performance.now() - hiddenStartedAtRef.current));
+        const visibleAtPerf = performance.now();
+        const bgMs = Math.max(0, Math.round(visibleAtPerf - hiddenStartedAtRef.current));
         pageBgHiddenMsRef.current += bgMs;
+        if (imageFullscreenHiddenStartedAtPerfRef.current !== null) {
+          imageFullscreenHiddenMsRef.current += Math.max(0, visibleAtPerf - imageFullscreenHiddenStartedAtPerfRef.current);
+          imageFullscreenHiddenStartedAtPerfRef.current = null;
+        }
         hiddenStartedAtRef.current = null;
         lifecycleExitFlushedRef.current = false;
         visibilityEventsRef.current.push({
@@ -292,7 +325,7 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
     if (!isImageFullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setIsImageFullscreen(false);
+        handleToggleFullscreen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -300,7 +333,20 @@ export function ReaderPage({ session, story, showPinyinHint, onExit }: ReaderPag
   }, [isImageFullscreen]);
 
   const handleToggleFullscreen = (nextState?: boolean) => {
-    setIsImageFullscreen((prev) => (typeof nextState === 'boolean' ? nextState : !prev));
+    const next = typeof nextState === 'boolean' ? nextState : !isImageFullscreen;
+    if (next === isImageFullscreen) return;
+    const nowPerf = performance.now();
+    if (isImageFullscreen) {
+      imageFullscreenMsRef.current = currentImageFullscreenMs(nowPerf);
+      imageFullscreenStartedAtPerfRef.current = null;
+      imageFullscreenHiddenMsRef.current = 0;
+      imageFullscreenHiddenStartedAtPerfRef.current = null;
+    } else {
+      imageFullscreenStartedAtPerfRef.current = nowPerf;
+      imageFullscreenHiddenMsRef.current = 0;
+      imageFullscreenHiddenStartedAtPerfRef.current = null;
+    }
+    setIsImageFullscreen(next);
   };
 
   const handleTokenClick = async (token: SentenceToken, spokenText?: string) => {
