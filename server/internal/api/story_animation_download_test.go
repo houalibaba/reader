@@ -306,6 +306,76 @@ func TestStoryListAndDetailExposeAnimationDownloadStatus(t *testing.T) {
 	}
 }
 
+type storyAnimationRepeatedByteReader struct{}
+
+func (storyAnimationRepeatedByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
+func TestDownloadQueuedStoryAnimationAcceptsRemoteMediaOver64MiB(t *testing.T) {
+	const payloadSize int64 = 64*1024*1024 + 1024
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.FormatInt(payloadSize, 10))
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.CopyN(w, storyAnimationRepeatedByteReader{}, payloadSize); err != nil {
+			t.Errorf("stream large animation fixture: %v", err)
+		}
+	}))
+	defer source.Close()
+
+	srv := newTestServer(t, "1234")
+	if err := os.WriteFile(filepath.Join(srv.cfg.DataDir, config.MountMarkerFile), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("create external-disk marker: %v", err)
+	}
+	srv.allowLoopbackImageFetch = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mediaURL, targetName, targetPath, err := srv.downloadQueuedStoryAnimation(ctx, "story_animation_large", source.URL+"/video.mp4")
+	if err != nil {
+		t.Fatalf("download animation above the former 64 MiB cap: %v", err)
+	}
+	if !strings.HasPrefix(mediaURL, "/media/stories/story_animation_large/") || filepath.Base(targetPath) != targetName {
+		t.Fatalf("unexpected published animation: url=%q name=%q path=%q", mediaURL, targetName, targetPath)
+	}
+	stat, err := os.Stat(targetPath)
+	if err != nil || stat.Size() != payloadSize {
+		t.Fatalf("large animation was not fully stored: size=%v err=%v", func() int64 {
+			if stat == nil {
+				return -1
+			}
+			return stat.Size()
+		}(), err)
+	}
+}
+
+func TestDownloadQueuedStoryAnimationRejectsRemoteMediaOver512MiB(t *testing.T) {
+	const declaredSize = storyAnimationMaxRemoteBytes + 1
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.FormatInt(declaredSize, 10))
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer source.Close()
+
+	srv := newTestServer(t, "1234")
+	if err := os.WriteFile(filepath.Join(srv.cfg.DataDir, config.MountMarkerFile), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("create external-disk marker: %v", err)
+	}
+	srv.allowLoopbackImageFetch = true
+	_, _, _, err := srv.downloadQueuedStoryAnimation(context.Background(), "story_animation_too_large", source.URL+"/video.mp4")
+	if err == nil || !strings.Contains(err.Error(), "512 MiB") {
+		t.Fatalf("expected a clear 512 MiB rejection, got %v", err)
+	}
+	storyDir := filepath.Join(srv.cfg.MediaDir(), "stories", "story_animation_too_large")
+	if _, err := os.Stat(storyDir); !os.IsNotExist(err) {
+		t.Fatalf("oversized animation should be rejected before creating a story media directory, stat err=%v", err)
+	}
+}
+
 func TestDownloadClippedStoryAnimationEndToEnd(t *testing.T) {
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {

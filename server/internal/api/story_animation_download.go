@@ -24,6 +24,7 @@ const (
 	storyAnimationMaxAttempts       = 8
 	storyAnimationMaxClipSeconds    = 4 * 60 * 60
 	storyAnimationMaxTransferBytes  = int64(2 * 1024 * 1024 * 1024)
+	storyAnimationMaxRemoteBytes    = int64(512 * 1024 * 1024)
 	storyAnimationMaxRangeBytes     = int64(4 * 1024 * 1024)
 	storyAnimationRetryBase         = time.Minute
 	storyAnimationDownloadTimeout   = 6 * time.Hour
@@ -307,9 +308,11 @@ func (s *Server) downloadQueuedStoryAnimation(ctx context.Context, storyID, rawU
 	if clip != nil {
 		return s.downloadClippedStoryAnimation(ctx, storyID, rawURL, *clip)
 	}
-	mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, s.newSSRFProtectedImageClient(), storyID, rawURL)
+	animationClient := s.newSSRFProtectedImageClient()
+	animationClient.Timeout = storyAnimationDownloadTimeout
+	mediaURL, targetName, targetPath := s.importGistStoryAnimation(ctx, animationClient, storyID, rawURL)
 	if mediaURL == "" {
-		return "", "", "", errors.New("remote animation could not be downloaded; it must be public HTTPS media no larger than 64 MiB")
+		return "", "", "", errors.New("remote animation could not be downloaded; it must be public HTTPS media no larger than 512 MiB")
 	}
 	return mediaURL, targetName, targetPath, nil
 }

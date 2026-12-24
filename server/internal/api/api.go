@@ -3171,15 +3171,24 @@ func (s *Server) downloadRemoteStoryAnimation(ctx context.Context, imgClient *ht
 	if resp.StatusCode != http.StatusOK {
 		return "", "", ""
 	}
+	maxBytes := storyAnimationMaxRemoteBytes
+	if resp.ContentLength > maxBytes {
+		return "", "", ""
+	}
+	if resp.ContentLength > 0 {
+		freeMB, hasMinimum, err := s.cfg.CheckFreeDiskMB()
+		if err != nil || !hasMinimum {
+			return "", "", ""
+		}
+		requiredMB := s.cfg.MinFreeDiskMB + (uint64(resp.ContentLength)+(1<<20)-1)/(1<<20)
+		if freeMB < requiredMB {
+			return "", "", ""
+		}
+	}
 
 	storyDir := filepath.Join(s.cfg.MediaDir(), "stories", storyID)
 	if err := os.MkdirAll(storyDir, 0o755); err != nil {
 		return "", "", ""
-	}
-
-	maxBytes := s.maxUploadBytes()
-	if maxBytes > 64*1024*1024 {
-		maxBytes = 64 * 1024 * 1024
 	}
 
 	tmpFile, err := os.CreateTemp(storyDir, ".reward_remote_*.tmp")
