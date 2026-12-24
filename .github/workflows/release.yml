@@ -94,7 +94,7 @@ jobs:
         run: |
           cd server
           go mod tidy
-          go test -v ./...
+          go test -ldflags="-X reader/server/internal/updater.CurrentVersion=${{ steps.version.outputs.version }}" -v ./...
 
       - name: Build baseline x86-64 (Atom x5-Z8350 safe) & arm64 static binaries
         run: |
