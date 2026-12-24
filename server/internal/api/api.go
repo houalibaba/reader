@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -158,6 +159,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/admin/gist-push-prompt", s.requireGuardianPIN(s.handleAdminGistPushPrompt))
 	mux.HandleFunc("/api/v1/admin/export", s.requireGuardianPIN(s.handleAdminExport))
 	mux.HandleFunc("/api/v1/admin/events/", s.requireGuardianPIN(s.handleAdminEventValidity))
+	mux.HandleFunc("/api/v1/admin/polyphones/pending", s.requireGuardianPIN(s.handleAdminPendingPolyphones))
+	mux.HandleFunc("/api/v1/admin/polyphones/confirm", s.requireGuardianPIN(s.handleAdminConfirmPolyphone))
 	mux.HandleFunc("/api/v1/admin/sessions/", s.requireGuardianPIN(s.handleAdminReadingSessionSubroutes))
 	mux.HandleFunc("/api/v1/admin/stories/", s.requireGuardianPIN(s.handleAdminStoriesSubroutes))
 	mux.HandleFunc("/api/v1/admin/update/check", s.requireGuardianPIN(s.handleAdminUpdateCheck))
@@ -213,6 +216,155 @@ func (s *Server) requireGuardianPIN(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+type pendingPolyphoneTokenDTO struct {
+	TokenID         string `json:"token_id"`
+	StoryID         string `json:"story_id"`
+	StoryTitle      string `json:"story_title"`
+	VersionID       string `json:"version_id"`
+	VersionNumber   int    `json:"version_number"`
+	SentenceID      string `json:"sentence_id"`
+	SentenceIndex   int    `json:"sentence_index"`
+	SentenceText    string `json:"sentence_text"`
+	TokenIndex      int    `json:"token_index"`
+	Character       string `json:"character"`
+	Pinyin          string `json:"pinyin"`
+	Word            string `json:"word"`
+	ProofreadStatus string `json:"proofread_status"`
+}
+
+func (s *Server) handleAdminPendingPolyphones(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 500 {
+			writeError(w, http.StatusBadRequest, "limit must be between 1 and 500")
+			return
+		}
+		limit = parsed
+	}
+	offset := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return
+		}
+		offset = parsed
+	}
+
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT st.id, s.id, s.title, sv.id, sv.version_number,
+		       ss.id, ss.sequence_index, ss.text, st.token_index,
+		       st.character, st.pinyin, st.word
+		FROM sentence_tokens st
+		JOIN story_sentences ss ON ss.id = st.sentence_id
+		JOIN story_versions sv ON sv.id = ss.version_id
+		JOIN stories s ON s.id = sv.story_id
+		WHERE st.is_polyphone = 1 AND st.proofread_status = 'pending'
+		ORDER BY s.title COLLATE NOCASE, sv.version_number DESC, ss.sequence_index, st.token_index
+		LIMIT ? OFFSET ?
+	`, limit+1, offset)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := make([]pendingPolyphoneTokenDTO, 0, limit+1)
+	for rows.Next() {
+		var item pendingPolyphoneTokenDTO
+		if err := rows.Scan(
+			&item.TokenID, &item.StoryID, &item.StoryTitle, &item.VersionID, &item.VersionNumber,
+			&item.SentenceID, &item.SentenceIndex, &item.SentenceText, &item.TokenIndex,
+			&item.Character, &item.Pinyin, &item.Word,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		item.ProofreadStatus = "pending"
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":    items,
+		"limit":    limit,
+		"offset":   offset,
+		"has_more": hasMore,
+	})
+}
+
+func (s *Server) handleAdminConfirmPolyphone(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		TokenID string `json:"token_id"`
+		Pinyin  string `json:"pinyin"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	req.TokenID = strings.TrimSpace(req.TokenID)
+	req.Pinyin = strings.TrimSpace(req.Pinyin)
+	if req.TokenID == "" || !validPinyinReading(req.Pinyin) {
+		writeError(w, http.StatusBadRequest, "token_id and a valid single-syllable pinyin reading are required")
+		return
+	}
+
+	result, err := s.db.ExecContext(r.Context(), `
+		UPDATE sentence_tokens
+		SET pinyin = ?, proofread_status = 'verified'
+		WHERE id = ? AND is_polyphone = 1 AND proofread_status = 'pending'
+	`, req.Pinyin, req.TokenID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if updated == 0 {
+		writeError(w, http.StatusNotFound, "pending polyphone token not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"token_id":         req.TokenID,
+		"pinyin":           req.Pinyin,
+		"proofread_status": "verified",
+	})
+}
+
+func validPinyinReading(reading string) bool {
+	runes := []rune(reading)
+	if len(runes) == 0 || len(runes) > 24 {
+		return false
+	}
+	for _, r := range runes {
+		if unicode.In(r, unicode.Latin) || (r >= '1' && r <= '5') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // verifyStorageWritable 运行时严格复查外接盘挂载标记与可用空间（fail-closed），
@@ -2399,14 +2551,15 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 	defer func() { _ = sentRows.Close() }()
 
 	type tokenDTO struct {
-		ID          string `json:"id"`
-		TokenIndex  int    `json:"token_index"`
-		Character   string `json:"character"`
-		Pinyin      string `json:"pinyin"`
-		Word        string `json:"word"`
-		WordIndex   int    `json:"word_index"`
-		AudioURL    string `json:"audio_url"`
-		IsPolyphone bool   `json:"is_polyphone"`
+		ID              string `json:"id"`
+		TokenIndex      int    `json:"token_index"`
+		Character       string `json:"character"`
+		Pinyin          string `json:"pinyin"`
+		Word            string `json:"word"`
+		WordIndex       int    `json:"word_index"`
+		AudioURL        string `json:"audio_url"`
+		IsPolyphone     bool   `json:"is_polyphone"`
+		ProofreadStatus string `json:"proofread_status"`
 	}
 	type sentenceDTO struct {
 		ID            string     `json:"id"`
@@ -2430,8 +2583,8 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 
 	for i := range sentences {
 		tokRows, err := s.db.QueryContext(r.Context(), `
-			SELECT id, token_index, character, pinyin, word, word_index, COALESCE(audio_url, ''), is_polyphone
-			FROM sentence_tokens
+				SELECT id, token_index, character, pinyin, word, word_index, COALESCE(audio_url, ''), is_polyphone, COALESCE(proofread_status, 'verified')
+				FROM sentence_tokens
 			WHERE sentence_id = ?
 			ORDER BY token_index ASC
 		`, sentences[i].ID)
@@ -2444,12 +2597,15 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 		for tokRows.Next() {
 			var t tokenDTO
 			var poly int
-			if err := tokRows.Scan(&t.ID, &t.TokenIndex, &t.Character, &t.Pinyin, &t.Word, &t.WordIndex, &t.AudioURL, &poly); err != nil {
+			if err := tokRows.Scan(&t.ID, &t.TokenIndex, &t.Character, &t.Pinyin, &t.Word, &t.WordIndex, &t.AudioURL, &poly, &t.ProofreadStatus); err != nil {
 				_ = tokRows.Close()
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
 			t.IsPolyphone = poly == 1
+			if t.ProofreadStatus == "" {
+				t.ProofreadStatus = "verified"
+			}
 			if !s.isRealMediaAudio(t.AudioURL) {
 				t.AudioURL = ""
 			}
@@ -2470,13 +2626,14 @@ func (s *Server) handleStoryVersionDetail(w http.ResponseWriter, r *http.Request
 					tokens[idx].Word = reTokens[idx].Word
 					tokens[idx].WordIndex = reTokens[idx].WordIndex
 					tokens[idx].IsPolyphone = reTokens[idx].IsPolyphone
+					tokens[idx].ProofreadStatus = reTokens[idx].ProofreadStatus
 					polyInt := 0
 					if tokens[idx].IsPolyphone {
 						polyInt = 1
 					}
 					_, _ = s.db.ExecContext(r.Context(), `
-						UPDATE sentence_tokens SET pinyin = ?, word = ?, word_index = ?, is_polyphone = ? WHERE id = ?
-					`, tokens[idx].Pinyin, tokens[idx].Word, tokens[idx].WordIndex, polyInt, tokens[idx].ID)
+						UPDATE sentence_tokens SET pinyin = ?, word = ?, word_index = ?, is_polyphone = ?, proofread_status = ? WHERE id = ?
+					`, tokens[idx].Pinyin, tokens[idx].Word, tokens[idx].WordIndex, polyInt, tokens[idx].ProofreadStatus, tokens[idx].ID)
 				}
 			}
 		}

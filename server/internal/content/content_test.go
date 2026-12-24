@@ -112,7 +112,7 @@ func TestValidateManifestAllowsWhitespaceSeparatorTokens(t *testing.T) {
 	}
 }
 
-func TestSegmentAndAnnotatePreservesPolyphoneFlagsAndContext(t *testing.T) {
+func TestSegmentAndAnnotateSetsProofreadStatusForContextualAndFallbackPolyphones(t *testing.T) {
 	tests := []struct {
 		name       string
 		text       string
@@ -120,12 +120,14 @@ func TestSegmentAndAnnotatePreservesPolyphoneFlagsAndContext(t *testing.T) {
 		wantPinyin string
 		wantWord   string
 		wantPoly   bool
+		wantStatus string
 	}{
-		{name: "single character retains ambiguity flag", text: "行", tokenIdx: 0, wantPinyin: "xíng", wantWord: "行", wantPoly: true},
-		{name: "bank context", text: "银行", tokenIdx: 1, wantPinyin: "háng", wantWord: "银行", wantPoly: true},
-		{name: "particle context", text: "看着", tokenIdx: 1, wantPinyin: "zhe", wantWord: "看着", wantPoly: true},
-		{name: "着急 context", text: "着急", tokenIdx: 0, wantPinyin: "zháo", wantWord: "着急", wantPoly: true},
-		{name: "land context", text: "土地", tokenIdx: 1, wantPinyin: "dì", wantWord: "土地", wantPoly: true},
+		{name: "unmatched single polyphone is pending", text: "行", tokenIdx: 0, wantPinyin: "xíng", wantWord: "行", wantPoly: true, wantStatus: "pending"},
+		{name: "bank context is verified", text: "银行", tokenIdx: 1, wantPinyin: "háng", wantWord: "银行", wantPoly: true, wantStatus: "verified"},
+		{name: "particle context is verified", text: "看着", tokenIdx: 1, wantPinyin: "zhe", wantWord: "看着", wantPoly: true, wantStatus: "verified"},
+		{name: "着急 context is verified", text: "着急", tokenIdx: 0, wantPinyin: "zháo", wantWord: "着急", wantPoly: true, wantStatus: "verified"},
+		{name: "land context is verified", text: "土地", tokenIdx: 1, wantPinyin: "dì", wantWord: "土地", wantPoly: true, wantStatus: "verified"},
+		{name: "unambiguous single-character fallback stays verified", text: "熊", tokenIdx: 0, wantPinyin: "xióng", wantWord: "熊", wantPoly: false, wantStatus: "verified"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,8 +136,8 @@ func TestSegmentAndAnnotatePreservesPolyphoneFlagsAndContext(t *testing.T) {
 				t.Fatalf("token index %d out of range for %q", tc.tokenIdx, tc.text)
 			}
 			got := tokens[tc.tokenIdx]
-			if got.Pinyin != tc.wantPinyin || got.Word != tc.wantWord || got.IsPolyphone != tc.wantPoly {
-				t.Fatalf("token = (pinyin=%q, word=%q, poly=%t), want (%q, %q, %t)", got.Pinyin, got.Word, got.IsPolyphone, tc.wantPinyin, tc.wantWord, tc.wantPoly)
+			if got.Pinyin != tc.wantPinyin || got.Word != tc.wantWord || got.IsPolyphone != tc.wantPoly || got.ProofreadStatus != tc.wantStatus {
+				t.Fatalf("token = (pinyin=%q, word=%q, poly=%t, proofread_status=%q), want (%q, %q, %t, %q)", got.Pinyin, got.Word, got.IsPolyphone, got.ProofreadStatus, tc.wantPinyin, tc.wantWord, tc.wantPoly, tc.wantStatus)
 			}
 		})
 	}

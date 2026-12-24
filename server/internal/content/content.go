@@ -205,6 +205,10 @@ func SegmentAndAnnotate(sentenceID, text string) []TokenManifest {
 				py = sc.Pinyin
 				poly = sc.Poly
 			}
+			proofreadStatus := "verified"
+			if poly {
+				proofreadStatus = "pending"
+			}
 			tokens = append(tokens, TokenManifest{
 				ID:              fmt.Sprintf("%s_t%02d", sentenceID, tokenIdx),
 				TokenIndex:      tokenIdx,
@@ -213,7 +217,7 @@ func SegmentAndAnnotate(sentenceID, text string) []TokenManifest {
 				Word:            ch,
 				WordIndex:       wordIdx,
 				IsPolyphone:     poly,
-				ProofreadStatus: "verified",
+				ProofreadStatus: proofreadStatus,
 			})
 			tokenIdx++
 			wordIdx++

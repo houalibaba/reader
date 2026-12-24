@@ -45,6 +45,7 @@ export interface SentenceToken {
   word_index: number;
   audio_url: string;
   is_polyphone?: boolean;
+  proofread_status?: 'pending' | 'verified';
 }
 
 export interface StorySentence {
@@ -54,6 +55,29 @@ export interface StorySentence {
   image_url: string;
   audio_url: string;
   tokens: SentenceToken[];
+}
+
+export interface PendingPolyphoneToken {
+  token_id: string;
+  story_id: string;
+  story_title: string;
+  version_id: string;
+  version_number: number;
+  sentence_id: string;
+  sentence_index: number;
+  sentence_text: string;
+  token_index: number;
+  character: string;
+  pinyin: string;
+  word: string;
+  proofread_status: 'pending';
+}
+
+export interface PendingPolyphonesResponse {
+  items: PendingPolyphoneToken[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface StoryVersionDetail {
@@ -342,6 +366,34 @@ export const apiClient = {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   },
+
+  async listPendingPolyphones(pin: string, options: { limit?: number; offset?: number } = {}): Promise<PendingPolyphonesResponse> {
+    const params = new URLSearchParams({
+      limit: String(options.limit ?? 100),
+      offset: String(options.offset ?? 0)
+    });
+    const res = await fetch(`/api/v1/admin/polyphones/pending?${params.toString()}`, {
+      headers: { 'X-Guardian-Pin': pin }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  },
+
+  async confirmPolyphoneReading(pin: string, tokenId: string, pinyin: string): Promise<{ token_id: string; pinyin: string; proofread_status: 'verified' }> {
+    const res = await fetch('/api/v1/admin/polyphones/confirm', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Guardian-Pin': pin
+      },
+      body: JSON.stringify({ token_id: tokenId, pinyin })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  },
+
   async setReadingSessionConfirmation(pin: string, sessionId: string, isActualReading: boolean | null): Promise<void> {
     const res = await fetch(`/api/v1/admin/sessions/${encodeURIComponent(sessionId)}/reading-confirmation`, {
       method: 'POST',

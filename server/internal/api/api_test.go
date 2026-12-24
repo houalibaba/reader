@@ -1576,6 +1576,97 @@ func TestAdminReadingConfirmationRequiresPinAndCanBeRevisedOrCleared(t *testing.
 	}
 }
 
+func TestStoryVersionDetailReturnsProofreadStatus(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_proofread_status")
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_proofread_status', 'story_proofread_status', 1, '行。', 'proofread-checksum', 'published')`); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sentence_proofread_status', 'version_proofread_status', 0, '行。')`); err != nil {
+		t.Fatalf("seed story sentence: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index, is_polyphone, proofread_status) VALUES ('token_proofread_status', 'sentence_proofread_status', 0, '行', 'xíng', '行', 0, 1, 'pending')`); err != nil {
+		t.Fatalf("seed pending token: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stories/story_proofread_status/versions/version_proofread_status", nil)
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("story detail status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var response struct {
+		Sentences []struct {
+			Tokens []struct {
+				ProofreadStatus string `json:"proofread_status"`
+			} `json:"tokens"`
+		} `json:"sentences"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode story detail response: %v", err)
+	}
+	if len(response.Sentences) != 1 || len(response.Sentences[0].Tokens) != 1 {
+		t.Fatalf("story detail token structure = %+v, want one sentence with one token", response.Sentences)
+	}
+	if got := response.Sentences[0].Tokens[0].ProofreadStatus; got != "pending" {
+		t.Fatalf("proofread_status = %q, want pending", got)
+	}
+}
+
+func TestAdminPolyphoneProofreadListAndConfirmation(t *testing.T) {
+	srv := newTestServer(t, "1234")
+	seedTestStory(t, srv, "story_polyphone_queue")
+	if _, err := srv.db.Exec(`INSERT INTO story_versions (id, story_id, version_number, text_content, checksum, status) VALUES ('version_polyphone_queue', 'story_polyphone_queue', 1, '行。', 'polyphone-queue-checksum', 'published')`); err != nil {
+		t.Fatalf("seed story version: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO story_sentences (id, version_id, sequence_index, text) VALUES ('sentence_polyphone_queue', 'version_polyphone_queue', 0, '行。')`); err != nil {
+		t.Fatalf("seed story sentence: %v", err)
+	}
+	if _, err := srv.db.Exec(`INSERT INTO sentence_tokens (id, sentence_id, token_index, character, pinyin, word, word_index, is_polyphone, proofread_status) VALUES ('token_polyphone_queue', 'sentence_polyphone_queue', 0, '行', 'xíng', '行', 0, 1, 'pending')`); err != nil {
+		t.Fatalf("seed pending token: %v", err)
+	}
+
+	handler := srv.Routes()
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/api/v1/admin/polyphones/pending", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("pending list without PIN status = %d, want %d", unauthorized.Code, http.StatusUnauthorized)
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/polyphones/pending", nil)
+	listReq.Header.Set("X-Guardian-Pin", "1234")
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("pending list status = %d, want %d: %s", listRec.Code, http.StatusOK, listRec.Body.String())
+	}
+	var listed struct {
+		Items []pendingPolyphoneTokenDTO `json:"items"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode pending list: %v", err)
+	}
+	if len(listed.Items) != 1 || listed.Items[0].TokenID != "token_polyphone_queue" || listed.Items[0].SentenceText != "行。" || listed.Items[0].ProofreadStatus != "pending" {
+		t.Fatalf("pending list items = %+v, want the one contextualized pending polyphone", listed.Items)
+	}
+
+	confirmReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/polyphones/confirm", bytes.NewBufferString(`{"token_id":"token_polyphone_queue","pinyin":"háng"}`))
+	confirmReq.Header.Set("X-Guardian-Pin", "1234")
+	confirmReq.Header.Set("Content-Type", "application/json")
+	confirmRec := httptest.NewRecorder()
+	handler.ServeHTTP(confirmRec, confirmReq)
+	if confirmRec.Code != http.StatusOK {
+		t.Fatalf("confirm status = %d, want %d: %s", confirmRec.Code, http.StatusOK, confirmRec.Body.String())
+	}
+	var savedPinyin, savedStatus string
+	if err := srv.db.QueryRow(`SELECT pinyin, proofread_status FROM sentence_tokens WHERE id = 'token_polyphone_queue'`).Scan(&savedPinyin, &savedStatus); err != nil {
+		t.Fatalf("query confirmed token: %v", err)
+	}
+	if savedPinyin != "háng" || savedStatus != "verified" {
+		t.Fatalf("saved token = (%q, %q), want (háng, verified)", savedPinyin, savedStatus)
+	}
+}
+
 func TestSessionCharacterTapTextsAreGroupedAndSortedByClickCount(t *testing.T) {
 	srv := newTestServer(t, "1234")
 	seedTestStory(t, srv, "story_tap_texts")
